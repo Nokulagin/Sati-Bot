@@ -35,7 +35,8 @@ class Track:
 
     @property
     def source_name(self) -> str:
-        return SOURCES[self.source].name
+        source = SOURCES.get(self.source)
+        return source.name if source else SOURCE_NAMES.get(self.source, self.source)
 
 
 class Source:
@@ -159,6 +160,9 @@ class SoundCloud(Source):
 
 
 SOURCES: dict[str, Source] = {s.key: s for s in [YouTube(), SoundCloud()]}
+
+# Display names of non-download "sources" such as the music catalogs (filled in by catalog.py).
+SOURCE_NAMES: dict[str, str] = {}
 
 # Recently seen search results, so a failed download knows which song to look for elsewhere.
 _known: OrderedDict[str, Track] = OrderedDict()

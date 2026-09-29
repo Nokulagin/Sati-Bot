@@ -50,6 +50,7 @@ from telegram.ext import (
 )
 
 from albums import Album, album_tracks, find_uploads, search_albums
+from catalog import catalog_meta, is_catalog_key, search_catalog
 from metadata import TrackMeta, enrich, guess_artist_title
 from sources import SOURCES, Track, find_collection, find_link, known_track, playlist_tracks, resolve, search_all
 
@@ -144,8 +145,14 @@ track_locks: dict[str, asyncio.Lock] = {}
 
 
 def search_tracks(query: str, count: int) -> list[Track]:
-    """Search the sources (fallback order), dropping tracks too long to send."""
-    return [t for t in search_all(query, count) if not (t.duration and t.duration > MAX_DURATION)]
+    """Search the catalogs (iTunes, Deezer) first; only if they find nothing, the download sources.
+
+    Tracks too long to send are dropped.
+    """
+    found = search_catalog(query, count)
+    if not found:
+        found = search_all(query, count)
+    return [t for t in found if not (t.duration and t.duration > MAX_DURATION)]
 
 
 def _reject_unsuitable(info: dict, *, incomplete: bool) -> str | None:
@@ -270,8 +277,43 @@ async def describe(key: str) -> tuple[str, str, int | None] | None:
     return (artist, title, duration) if artist and title else None
 
 
+async def download_matching(meta: TrackMeta, workdir: Path, taken: set[str] | None = None) -> Download | None:
+    """Find an upload of a catalog track (YouTube, then SoundCloud) and download it, tagged with ``meta``.
+
+    ``taken`` holds uploads already used (for other tracks of the same album) and is updated.
+    """
+    tried = 0
+    # Loose: same artist + same length also counts, for tracks listed under a translated title.
+    async for upload in candidate_uploads(meta.artist, meta.title, meta.duration, exclude=set(), loose=True):
+        if taken is not None and upload.key in taken:
+            continue
+        if tried == MAX_ALTERNATIVES * 2:
+            break
+        tried += 1
+        if taken is not None:
+            taken.add(upload.key)
+        try:
+            download = await try_download(upload.key, workdir, meta)
+        except Unavailable:
+            continue
+        log.info("Matched %s - %s to %s (%s: %s)", meta.artist, meta.title, upload.key, upload.source_name, upload.title)
+        return download
+    return None
+
+
 async def fetch(key: str, workdir: Path, meta: TrackMeta | None = None) -> Download:
-    """Download a track; if that upload is unavailable, download another upload of the same song."""
+    """Download a track; if that upload is unavailable, download another upload of the same song.
+
+    Catalog tracks (iTunes/Deezer results) have no upload of their own: one is found on YouTube/SoundCloud.
+    """
+    if is_catalog_key(key):
+        catalog_tags = await asyncio.to_thread(catalog_meta, key)
+        if catalog_tags is None:
+            raise TrackError("I couldn't look this track up any more — search for it again.")
+        if download := await download_matching(catalog_tags, workdir):
+            return download
+        raise TrackError("I couldn't find this track on YouTube or SoundCloud — try another result.")
+
     try:
         return await try_download(key, workdir, meta)
     except Unavailable:
@@ -379,22 +421,9 @@ async def fetch_album_item(item: AlbumItem, root: Path, taken: set[str]) -> Albu
         try:
             if item.key:
                 return AlbumResult(item, download=await fetch(item.key, workdir))
-            # Catalog track: try matching uploads (YouTube first, then SoundCloud) until one works.
-            meta = item.meta
-            tried = 0
-            # Loose: same artist + same length also counts, for tracks listed under a translated title.
-            async for upload in candidate_uploads(meta.artist, meta.title, meta.duration, exclude=set(), loose=True):
-                if upload.key in taken:
-                    continue  # already used for another track of this album
-                if tried == MAX_ALTERNATIVES * 2:
-                    break
-                tried += 1
-                taken.add(upload.key)
-                try:
-                    return AlbumResult(item, download=await try_download(upload.key, workdir, meta))
-                except Unavailable:
-                    continue
-            return AlbumResult(item, error="not found")
+            # Catalog track: find a matching upload (YouTube first, then SoundCloud).
+            download = await download_matching(item.meta, workdir, taken)
+            return AlbumResult(item, download=download) if download else AlbumResult(item, error="not found")
         except TrackError as exc:
             return AlbumResult(item, error=str(exc))
         except Exception:

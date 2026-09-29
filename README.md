@@ -75,6 +75,22 @@ pattern as `sources.py`.
 Tracks uploaded before this feature keep their old tags. Delete
 `file_ids.json` to re-download them with the new tags.
 
+## Catalog-first search
+
+Song searches (private chat and inline) go to the music catalogs first:
+**iTunes** and **Deezer** are searched in parallel (about 0.3–0.5 s), their
+results are interleaved, and the same song listed in both appears once. Results
+show the catalog's clean title, artist and exact length, labelled "iTunes" or
+"Deezer".
+
+When you pick a catalog track, the bot finds an upload of it: YouTube first,
+then SoundCloud, using the same title/artist/length checks as albums (including
+the same-artist, same-length fallback for translated titles). The file is
+tagged with the catalog's data: album, track number, year, genre and cover.
+
+If neither catalog finds anything (beats, obscure uploads, remixes that only
+exist on YouTube), the search falls back to YouTube, then SoundCloud, as before.
+
 ## Sources and fallback
 
 **YouTube is the main source, and SoundCloud is the fallback:**
