@@ -45,6 +45,14 @@ removing noise like "(Official Video)" or "[Lyrics]", and looks the song up in
 artist, album, album artist, year, genre, track number and a square cover of up
 to 1000 px. These are written into the MP3 with mutagen.
 
+**Japanese (and mixed-script) titles:** uploads like `YOASOBI「群青」Official
+Music Video` are understood: the title is taken from inside 「」. Titles are
+compared in several forms: the original, bracketed alternatives, parts around
+`・` or `/`, and a romanized version made with pykakasi (群青 → gunjou, with long
+vowels folded so it also matches "Gunjo"). A Japanese upload therefore matches
+the romanized/English iTunes title, and gets tagged with it. "English Ver.",
+"TV size" and "off vocal" count as separate recordings.
+
 If nothing matches (live versions, covers, remixes the databases don't have),
 the MP3 gets the cleaned-up YouTube title and the video thumbnail cropped to a
 square. Lookup providers live in `metadata.py` and follow the same plug-in

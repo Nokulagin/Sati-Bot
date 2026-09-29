@@ -19,6 +19,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 
 import httpx
+import pykakasi
 from mutagen.id3 import APIC, ID3, TALB, TCON, TDRC, TIT2, TPE1, TPE2, TPOS, TRCK
 
 from sources import clean_artist
@@ -65,6 +66,8 @@ NOISE_WORDS = (
 )
 NOISE_BRACKETS = re.compile(rf"\s*[(\[【「][^)\]】」]*\b(?:{NOISE_WORDS})\b[^)\]】」]*[)\]】」]", re.I)
 DASH = re.compile(r"\s+[-–—]\s+")
+SLASH = re.compile(r"\s+[/／]\s+")
+JP_TITLE = re.compile(r"^\s*(?P<artist>[^「『\s][^「『]*?)\s*[「『](?P<title>[^」』]+)[」』]")
 
 
 def clean_title(title: str) -> str:
@@ -80,8 +83,15 @@ def guess_artist_title(info: dict) -> tuple[str, str]:
         # YouTube Music / "Artist - Topic" uploads come with proper fields.
         return info["artist"], info["track"]
 
-    title = clean_title(info.get("title") or "")
+    raw = info.get("title") or ""
+    # Japanese style: 'YOASOBI「群青」Official Music Video' — the title is inside the brackets.
+    if match := JP_TITLE.match(raw):
+        return match["artist"].strip(), match["title"].strip()
+
+    title = clean_title(raw)
     parts = DASH.split(title, maxsplit=1)
+    if len(parts) != 2:
+        parts = SLASH.split(title, maxsplit=1)  # "Artist / Title"
     if len(parts) == 2 and all(parts):
         return parts[0].strip(), parts[1].strip(" \"'«»“”")
     return clean_artist(info.get("channel") or info.get("uploader")), title
@@ -91,7 +101,56 @@ def guess_artist_title(info: dict) -> tuple[str, str]:
 # Matching
 # --------------------------------------------------------------------------- #
 
-VERSION_WORDS = re.compile(r"\b(remix|live|acoustic|instrumental|cover|slowed|sped up|nightcore|karaoke)\b", re.I)
+VERSION_WORDS = re.compile(
+    r"\b(remix|live|acoustic|instrumental|cover|slowed|sped up|nightcore|karaoke|"
+    r"english ver|tv size|off vocal)",
+    re.I,
+)
+
+# --- Matching across scripts: "群青" / "Gunjou" / "Gunjo" should all be the same title.
+
+_kakasi = pykakasi.kakasi()
+JAPANESE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]")
+ALT_SPLIT = re.compile(r"\s*(?:・|\s/\s|／|\|)\s*")
+BRACKETED = re.compile(r"[(\[（【「『]([^)\]）】」』]+)[)\]）】」』]")
+
+
+def romanize(text: str) -> str:
+    """Japanese kana/kanji to Latin letters (Hepburn); other text is left as it is."""
+    if not JAPANESE.search(text):
+        return text
+    return " ".join(part["hepburn"] or part["orig"] for part in _kakasi.convert(text))
+
+
+def _fold(text: str) -> str:
+    """Compact form for comparing: romanized, lowercase, no spaces/punctuation, long vowels shortened."""
+    text = re.sub(r"[^\w]", "", _normalize(romanize(text)).replace(" ", ""))
+    for long, short in (("ou", "o"), ("oo", "o"), ("uu", "u"), ("aa", "a"), ("ii", "i")):
+        text = text.replace(long, short)
+    return text
+
+
+def title_variants(title: str) -> set[str]:
+    """Every name a title might go by: the whole, bracketed alternatives, and parts around ・ or /."""
+    pieces = {title, BRACKETED.sub(" ", title)}
+    pieces.update(BRACKETED.findall(title))
+    for piece in list(pieces):
+        pieces.update(ALT_SPLIT.split(piece))
+    variants = {_fold(p) for p in pieces}
+    return {v for v in variants if len(v) >= 2}
+
+
+def _title_score(want: str, got: str) -> float:
+    best = 0.0
+    for a in title_variants(want):
+        for b in title_variants(got):
+            score = _similar(a, b)
+            # Uploads often append extras after the title ("… - Album Name - Lyrics HQ").
+            shorter, longer = sorted((a, b), key=len)
+            if len(shorter) >= 6 and longer.startswith(shorter):
+                score = max(score, 0.9)
+            best = max(best, score)
+    return best
 
 
 def _normalize(text: str, drop_brackets: bool = False) -> str:
@@ -118,13 +177,7 @@ def _similar(a: str, b: str) -> float:
 
 def match_score(meta: TrackMeta, duration: int | None, artist: str, title: str, cand_duration: int | None) -> float:
     """0 if ``meta`` isn't the same recording as the guess, otherwise a score (higher is better)."""
-    want_title = _normalize(title, drop_brackets=True)
-    got_title = _normalize(meta.title, drop_brackets=True)
-    title_score = _similar(want_title, got_title)
-    # Uploads often append extras after the title ("… - Album Name - Lyrics HQ").
-    shorter, longer = sorted((want_title, got_title), key=len)
-    if len(shorter.split()) >= 2 and longer.startswith(shorter + " "):
-        title_score = max(title_score, 0.9)
+    title_score = _title_score(title, meta.title)
     if title_score < 0.8:
         return 0
 
@@ -134,12 +187,17 @@ def match_score(meta: TrackMeta, duration: int | None, artist: str, title: str, 
 
     # Collaborations are credited in any order ("A & B" vs "B, A"), so compare individual names.
     want_names, got_names = _artist_names(artist), _artist_names(meta.artist)
-    if want_names & got_names:
+    if want_names & got_names or {_fold(n) for n in want_names} & {_fold(n) for n in got_names}:
         artist_score = 1.0
     else:
-        artist_score = _similar(_normalize(artist), _normalize(meta.artist))
+        artist_score = _similar(_fold(artist), _fold(meta.artist))
         if artist_score < 0.7:
-            return 0
+            # Japanese names romanize unreliably (米津玄師 vs Kenshi Yonezu): accept a different-script
+            # artist only when the title is a near-exact match and both lengths are known and close.
+            different_script = bool(JAPANESE.search(artist)) != bool(JAPANESE.search(meta.artist))
+            if not (different_script and title_score >= 0.9 and duration and cand_duration):
+                return 0
+            artist_score = 0.5
 
     # Music videos often add an intro/outro, so allow 10 s or 8 %, whichever is larger.
     if duration and cand_duration and abs(duration - cand_duration) > max(10, 0.08 * duration):
