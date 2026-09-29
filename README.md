@@ -8,6 +8,11 @@ as an MP3 with a title, artist, album and cover art.
 - **Albums:** tap **💿 Albums** under the results, use `/album artist album`, or
   paste a YouTube playlist, YouTube Music album or SoundCloud set link. The
   tracks arrive in groups of 10, sorted by track number.
+- **Links in inline mode:** paste a YouTube, YouTube Music or SoundCloud track
+  link after `@YourBot` to get that exact track. Paste a playlist, YouTube Music
+  album or SoundCloud set link to get a single "📃" result: picking it posts a
+  card, and the tracks are sent to your private chat with the bot (inline
+  results can post only one message).
 - **Inline mode:** in any chat, type `@YourBot song name` and pick a result.
   A "⏳ Downloading…" placeholder is posted and then replaced with the audio.
   Tracks that were downloaded before are sent right away.

@@ -12,6 +12,7 @@ Ways to use it:
 """
 
 import asyncio
+import hashlib
 import html
 import json
 import logging
@@ -52,7 +53,17 @@ from telegram.ext import (
 from albums import Album, album_tracks, find_uploads, search_albums
 from catalog import catalog_meta, is_catalog_key, search_catalog
 from metadata import TrackMeta, _fold, _normalize, artists_overlap, enrich, guess_artist_title, romanize, same_version
-from sources import SOURCES, Track, find_collection, find_link, known_track, playlist_tracks, resolve, search_all
+from sources import (
+    SOURCES,
+    Track,
+    find_collection,
+    find_link,
+    known_track,
+    playlist_tracks,
+    remember,
+    resolve,
+    search_all,
+)
 
 load_dotenv()
 
@@ -1026,6 +1037,126 @@ async def handle_chosen_album(context: ContextTypes.DEFAULT_TYPE, chosen) -> Non
     await update_card(f"✅ Sent {sent}/{total} tracks to your chat with @{username}.")
 
 
+# Playlist links picked inline, by a short token (inline result ids are limited to 64 bytes).
+inline_playlists: dict[str, str] = {}
+
+
+def open_bot_markup(bot_username: str) -> InlineKeyboardMarkup:
+    # A keyboard is also what makes Telegram report inline_message_id for later edits.
+    return InlineKeyboardMarkup([[InlineKeyboardButton(f"Open @{bot_username}", url=f"https://t.me/{bot_username}")]])
+
+
+async def answer_link(inline_query, context: ContextTypes.DEFAULT_TYPE, link: Track) -> None:
+    """A pasted track link: one result for that exact track."""
+    source = SOURCES[link.source]
+    info = await asyncio.to_thread(_basic_info, link.url)
+    if not info or not info.get("id"):
+        await inline_query.answer([], cache_time=10)
+        return
+
+    # SoundCloud links give "user/slug"; the numeric id keeps the result id short.
+    key = f"{source.key}:{info['id']}" if source.key == "sc" else link.key
+    if file_id := cache.get(key):
+        await inline_query.answer([InlineQueryResultCachedAudio(id=key, audio_file_id=file_id)], cache_time=60)
+        return
+
+    duration = int(info["duration"]) if info.get("duration") else None
+    track = Track(
+        source=source.key,
+        id=key.partition(":")[2],
+        title=info.get("title") or "Unknown title",
+        artist=info.get("artist") or info.get("channel") or info.get("uploader") or "",
+        duration=duration,
+        url=info.get("webpage_url") or link.url,
+        thumbnail=(
+            f"https://i.ytimg.com/vi/{info['id']}/mqdefault.jpg"
+            if source.key == "yt"
+            else next((t["url"] for t in reversed(info.get("thumbnails") or []) if t.get("url")), None)
+        ),
+    )
+    remember([track])  # lets a failed download look for another upload of the same song
+    if duration and duration > MAX_DURATION:
+        await inline_query.answer([], cache_time=10)
+        return
+    await inline_query.answer([track_result(track)], cache_time=60)
+
+
+async def answer_collection(inline_query, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:
+    """A pasted playlist/album/set link: one result that sends it all to the user's private chat."""
+    username = context.bot.username
+    try:
+        title, tracks = await asyncio.to_thread(playlist_tracks, url, MAX_ALBUM_TRACKS)
+    except Exception:
+        log.exception("Inline playlist lookup failed for %s", url)
+        await inline_query.answer([], cache_time=10)
+        return
+    if not tracks:
+        await inline_query.answer([], cache_time=10)
+        return
+
+    token = hashlib.sha1(url.encode()).hexdigest()[:16]
+    inline_playlists[token] = url
+    card = f"📃 <b>{html.escape(title)}</b>\n{len(tracks)} tracks\n\n⏳ Sending it to your chat with @{username}…"
+    result = InlineQueryResultArticle(
+        id=f"pl:{token}",
+        title=f"📃 {title}",
+        description=f"{len(tracks)} tracks · sent to your chat with @{username}",
+        input_message_content=InputTextMessageContent(card, parse_mode=ParseMode.HTML),
+        reply_markup=open_bot_markup(username),
+    )
+    await inline_query.answer([result], cache_time=60)
+
+
+async def handle_chosen_playlist(context: ContextTypes.DEFAULT_TYPE, chosen) -> None:
+    inline_id = chosen.inline_message_id
+    username = context.bot.username
+    url = inline_playlists.get(chosen.result_id.removeprefix("pl:"))
+
+    async def update_card(status: str) -> None:
+        try:
+            await context.bot.edit_message_text(
+                f"📃 Playlist\n\n{status}", inline_message_id=inline_id, reply_markup=open_bot_markup(username)
+            )
+        except BadRequest as exc:
+            log.info("Playlist card not updated: %s", exc)
+
+    if url is None:
+        await update_card("⌛ This link expired (the bot restarted) — paste it again.")
+        return
+    if context.user_data.get("album_busy"):
+        await update_card("⏳ Another album is still downloading — pick this one again when it's done.")
+        return
+    try:
+        result = await run_album_job(context, chosen.from_user.id, playlist_loader(url))
+    except Forbidden:
+        await update_card(f"⚠️ Open @{username}, press Start once, then pick the playlist again.")
+        return
+    if result is None:
+        await update_card("❌ Couldn't download this playlist.")
+        return
+    sent, total = result
+    await update_card(f"✅ Sent {sent}/{total} tracks to your chat with @{username}.")
+
+
+def track_result(t: Track):
+    """Inline result for one track: the audio itself if already uploaded, else a placeholder article."""
+    if file_id := cache.get(t.key):
+        # Already on Telegram's servers — send the audio right away.
+        return InlineQueryResultCachedAudio(id=t.key, audio_file_id=file_id)
+    return InlineQueryResultArticle(
+        id=t.key,
+        title=t.title,
+        description=" · ".join(filter(None, [t.source_name, t.artist, fmt_duration(t.duration)])),
+        thumbnail_url=t.thumbnail,
+        input_message_content=InputTextMessageContent(
+            f"⏳ Downloading <b>{html.escape(t.title)}</b>…", parse_mode=ParseMode.HTML
+        ),
+        # A keyboard is required for Telegram to report inline_message_id,
+        # which we need to swap this placeholder for the audio later.
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f"▶️ Open on {t.source_name}", url=t.url)]]),
+    )
+
+
 async def handle_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     inline_query = update.inline_query
     text = inline_query.query.strip()
@@ -1035,6 +1166,17 @@ async def handle_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE
             await inline_query.answer([], cache_time=5)
         except BadRequest:
             pass  # a stale query from before the bot started
+        return
+
+    try:
+        if url := find_collection(text):
+            await answer_collection(inline_query, context, url)
+            return
+        if link := find_link(text):
+            await answer_link(inline_query, context, link)
+            return
+    except TelegramError as exc:
+        log.error("Could not answer link query %r: %r", text, exc)
         return
 
     # Telegram asks for the next page (with an offset) as the user scrolls down.
@@ -1067,27 +1209,7 @@ async def handle_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE
     next_offset = str(offset + PAGE_SIZE) if more else ""
 
     results = [album_result(a, context.bot.username) for a in albums_found[:INLINE_ALBUMS]]
-    for t in tracks:
-        if file_id := cache.get(t.key):
-            # Already on Telegram's servers — send the audio right away.
-            results.append(InlineQueryResultCachedAudio(id=t.key, audio_file_id=file_id))
-            continue
-        results.append(
-            InlineQueryResultArticle(
-                id=t.key,
-                title=t.title,
-                description=" · ".join(filter(None, [t.source_name, t.artist, fmt_duration(t.duration)])),
-                thumbnail_url=t.thumbnail,
-                input_message_content=InputTextMessageContent(
-                    f"⏳ Downloading <b>{html.escape(t.title)}</b>…", parse_mode=ParseMode.HTML
-                ),
-                # A keyboard is required for Telegram to report inline_message_id,
-                # which we need to swap this placeholder for the audio later.
-                reply_markup=InlineKeyboardMarkup(
-                    [[InlineKeyboardButton(f"▶️ Open on {t.source_name}", url=t.url)]]
-                ),
-            )
-        )
+    results.extend(track_result(t) for t in tracks)
 
     try:
         await inline_query.answer(results, cache_time=300, next_offset=next_offset)
@@ -1109,6 +1231,9 @@ async def handle_chosen_inline(update: Update, context: ContextTypes.DEFAULT_TYP
         return  # A cached audio was sent — nothing left to do.
     if chosen.result_id.startswith("al:"):
         await handle_chosen_album(context, chosen)
+        return
+    if chosen.result_id.startswith("pl:"):
+        await handle_chosen_playlist(context, chosen)
         return
 
     key = chosen.result_id
