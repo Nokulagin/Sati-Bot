@@ -91,6 +91,16 @@ tagged with the catalog's data: album, track number, year, genre and cover.
 If neither catalog finds anything (beats, obscure uploads, remixes that only
 exist on YouTube), the search falls back to YouTube, then SoundCloud, as before.
 
+**Automatic pick (private chat):** when a song name is sent, the bot downloads
+the best result straight away if it's sure. That means every word typed is in
+the result's artist + title, the song title itself was typed, it's the version
+asked for (no live/remix unless requested), and no other artist's result fits
+too. `queen bohemian rhapsody` downloads immediately; `bohemian rhapsody`
+(Queen or Panic! At The Disco?) or just `daft punk` shows the list. A picked
+track gets a **🔎 Other results** button in case it's the wrong one. If the
+upload can't be found, the list is shown instead of an error. Inline mode
+always shows a list, which is how Telegram's inline mode works.
+
 ## Sources and fallback
 
 **YouTube is the main source, and SoundCloud is the fallback:**

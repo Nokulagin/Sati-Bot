@@ -51,7 +51,7 @@ from telegram.ext import (
 
 from albums import Album, album_tracks, find_uploads, search_albums
 from catalog import catalog_meta, is_catalog_key, search_catalog
-from metadata import TrackMeta, enrich, guess_artist_title
+from metadata import TrackMeta, _fold, _normalize, artists_overlap, enrich, guess_artist_title, romanize, same_version
 from sources import SOURCES, Track, find_collection, find_link, known_track, playlist_tracks, resolve, search_all
 
 load_dotenv()
@@ -631,6 +631,79 @@ async def open_search(update: Update, context: ContextTypes.DEFAULT_TYPE, query:
     await show_page(status, search_id, search, items, 0, has_next)
 
 
+def _tokens(text: str) -> list[str]:
+    """Words for comparing a query with a result: romanized, lowercase, folded."""
+    return [t for t in (_fold(w) for w in _normalize(romanize(text)).split()) if t]
+
+
+def pick_confident(query: str, tracks: list[Track]) -> Track | None:
+    """The result the user clearly meant, or None if it's worth asking.
+
+    Sure means: every word of the query is in the result's artist + title, it's the version asked for
+    (not a live/remix/… version unless the query says so), and no result by another artist fits too
+    ("bohemian rhapsody" fits Queen and Panic! At The Disco, so that one asks).
+    """
+    want = _tokens(query)
+    if not want:
+        return None
+
+    def fits(track: Track) -> bool:
+        have = _tokens(f"{track.artist} {track.title}")
+        joined = "".join(have)
+        if not all(w in have or (len(w) >= 4 and w in joined) for w in want):
+            return False
+        # The song title itself must be in the query too; "daft punk" alone names no song.
+        title_words = [_fold(w) for w in _normalize(romanize(track.title), drop_brackets=True).split()]
+        typed = "".join(want)
+        return bool(title_words) and all(w in want or w in typed for w in title_words if w)
+
+    fitting = [t for t in tracks[:PAGE_SIZE] if fits(t) and same_version(query, t.title)]
+    if not fitting:
+        return None
+    best = fitting[0]
+    if any(not artists_overlap(best.artist, t.artist) for t in fitting[1:]):
+        return None
+    return best
+
+
+async def search_and_download(update: Update, context: ContextTypes.DEFAULT_TYPE, query: str) -> None:
+    """Download the best match right away; show the results list only when unsure or when that fails."""
+    message = update.effective_message
+    status = await message.reply_text("🔎 Searching…")
+    search_id, search = new_search(context, query, "tracks")
+    try:
+        items, has_next = await load_page(search, 0)
+    except Exception:
+        log.exception("Search failed for %r", query)
+        await status.edit_text("⚠️ Search failed, please try again.")
+        return
+
+    if best := pick_confident(query, items):
+        label = f"{best.artist} - {best.title}" if best.artist else best.title
+        log.info("Sure about %r: %s (%s)", query, best.key, label)
+        await status.edit_text(f"🎯 <b>{html.escape(label)}</b>\n⏳ Downloading…", parse_mode=ParseMode.HTML)
+        others = InlineKeyboardMarkup([[InlineKeyboardButton("🔎 Other results", callback_data=f"ls:{search_id}")]])
+        if await deliver_to_chat(context, message.chat_id, best.key, label, message.message_id, status, others):
+            return
+        status = await message.reply_text("🔎 Here's everything I found:")
+    await show_page(status, search_id, search, items, 0, has_next)
+
+
+async def handle_other_results(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """'Other results' under an automatically picked track: post the full results list."""
+    query = update.callback_query
+    search_id = query.data.removeprefix("ls:")
+    search = context.user_data.get("searches", {}).get(search_id)
+    if search is None:
+        await query.answer("This search has expired — send the name again.", show_alert=True)
+        return
+    await query.answer()
+    search["mode"] = "tracks"
+    items, has_next = await load_page(search, 0)
+    status = await query.message.reply_text("🔎 Searching…")
+    await show_page(status, search_id, search, items, 0, has_next)
+
+
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     query = message.text.strip()
@@ -641,7 +714,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if link := find_link(query):
         await deliver_to_chat(context, message.chat_id, link.key, link.title, message.message_id)
         return
-    await open_search(update, context, query, "tracks")
+    await search_and_download(update, context, query)
 
 
 async def handle_album_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -675,7 +748,9 @@ async def load_page(search: dict, page: int) -> tuple[list, bool]:
 
 
 def track_label(track: Track) -> str:
-    suffix = f" · {track.source_name} · {fmt_duration(track.duration)}"
+    # Catalog results: the artist tells same-named songs apart. Uploads: the platform they're on.
+    middle = shorten(track.artist, 20) if is_catalog_key(track.key) and track.artist else track.source_name
+    suffix = f" · {middle} · {fmt_duration(track.duration)}"
     return shorten(track.title, max(22, 52 - len(suffix))) + suffix
 
 
@@ -771,31 +846,46 @@ async def handle_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 async def deliver_to_chat(
-    context: ContextTypes.DEFAULT_TYPE, chat_id: int, key: str, label: str, reply_to: int
-) -> None:
-    status = await context.bot.send_message(
-        chat_id,
-        f"⏳ Downloading <b>{html.escape(label)}</b>…",
-        parse_mode=ParseMode.HTML,
-        reply_to_message_id=reply_to,
-    )
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    key: str,
+    label: str,
+    reply_to: int,
+    status=None,
+    audio_markup: InlineKeyboardMarkup | None = None,
+) -> bool:
+    """Send the track to the chat; returns whether it was delivered.
+
+    ``status`` reuses an existing progress message; ``audio_markup`` goes under the delivered audio.
+    """
+    if status is None:
+        status = await context.bot.send_message(
+            chat_id,
+            f"⏳ Downloading <b>{html.escape(label)}</b>…",
+            parse_mode=ParseMode.HTML,
+            reply_to_message_id=reply_to,
+        )
     await context.bot.send_chat_action(chat_id, ChatAction.UPLOAD_VOICE)
 
     upload_chat = CACHE_CHAT_ID or chat_id
     try:
         file_id, uploaded_msg = await get_file_id(context.bot, key, upload_chat)
-        # If the file was uploaded straight into this chat it's already delivered.
-        if not (uploaded_msg and upload_chat == chat_id):
-            await context.bot.send_audio(chat_id, file_id)
+        if uploaded_msg and upload_chat == chat_id:
+            # Uploaded straight into this chat, so it's already delivered.
+            if audio_markup:
+                await context.bot.edit_message_reply_markup(chat_id, uploaded_msg, reply_markup=audio_markup)
+        else:
+            await context.bot.send_audio(chat_id, file_id, reply_markup=audio_markup)
     except TrackError as exc:
         await status.edit_text(f"❌ {exc}")
-        return
+        return False
     except Exception:
         log.exception("Failed to deliver %s", key)
         await status.edit_text("❌ Something went wrong while downloading this track.")
-        return
+        return False
 
     await status.delete()
+    return True
 
 
 # --------------------------------------------------------------------------- #
@@ -1028,6 +1118,7 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, handle_text))
     app.add_handler(CallbackQueryHandler(handle_pick, pattern=r"^dl:"))
     app.add_handler(CallbackQueryHandler(handle_album_pick, pattern=r"^al:"))
+    app.add_handler(CallbackQueryHandler(handle_other_results, pattern=r"^ls:"))
     app.add_handler(CallbackQueryHandler(handle_page, pattern=r"^(pg|md):"))
     app.add_handler(CallbackQueryHandler(handle_noop, pattern=r"^noop$"))
     app.add_handler(InlineQueryHandler(handle_inline_query))
