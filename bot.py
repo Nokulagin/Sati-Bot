@@ -45,7 +45,8 @@ from telegram.ext import (
     filters,
 )
 
-from sources import SOURCES, Track, clean_artist, find_link, resolve, search_all
+from metadata import enrich
+from sources import SOURCES, Track, find_link, resolve, search_all
 
 load_dotenv()
 
@@ -75,6 +76,8 @@ class Download:
     title: str
     performer: str
     duration: int | None
+    thumbnail: Path | None
+    provider: str
 
 
 def fmt_duration(seconds: int | None) -> str:
@@ -145,9 +148,8 @@ def download_audio(url: str, workdir: str) -> Download:
         "writethumbnail": True,
         "match_filter": _reject_unsuitable,
         "postprocessors": [
+            # Tags and cover are written afterwards by metadata.enrich().
             {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"},
-            {"key": "FFmpegMetadata", "add_metadata": True},
-            {"key": "EmbedThumbnail"},
         ],
     }
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -163,11 +165,18 @@ def download_audio(url: str, workdir: str) -> Download:
     if path.stat().st_size > TELEGRAM_UPLOAD_LIMIT:
         raise TrackError("The file is larger than Telegram's 50 MB limit for bots.")
 
+    thumbnail = next(
+        (Path(t["filepath"]) for t in info.get("thumbnails") or [] if t.get("filepath")),
+        None,
+    )
+    tagged = enrich(path, info, thumbnail, Path(workdir))
     return Download(
         path=path,
-        title=info.get("track") or info.get("title") or "Unknown title",
-        performer=info.get("artist") or clean_artist(info.get("channel") or info.get("uploader") or ""),
+        title=tagged.title,
+        performer=tagged.performer,
         duration=int(info["duration"]) if info.get("duration") else None,
+        thumbnail=tagged.thumbnail,
+        provider=tagged.provider,
     )
 
 
@@ -205,11 +214,17 @@ async def _download_and_upload(bot, key: str, upload_chat_id: int) -> tuple[str,
 
     async with download_slots:
         with tempfile.TemporaryDirectory(prefix="music-bot-") as workdir:
-            try:
-                track = await asyncio.to_thread(download_audio, source.track_url(track_id), workdir)
-            except yt_dlp.utils.DownloadError as exc:
-                log.warning("yt-dlp failed for %s: %s", key, exc)
-                raise TrackError(f"{source.name} refused to give this track. Try another result.") from exc
+            for attempt in (1, 2):
+                try:
+                    track = await asyncio.to_thread(download_audio, source.track_url(track_id), workdir)
+                    break
+                except yt_dlp.utils.DownloadError as exc:
+                    # YouTube sometimes answers 403 for a moment; a second try usually works.
+                    if attempt == 1 and "403" in str(exc):
+                        log.info("Got 403 for %s, retrying once", key)
+                        continue
+                    log.warning("yt-dlp failed for %s: %s", key, exc)
+                    raise TrackError(f"{source.name} refused to give this track. Try another result.") from exc
 
             filename = re.sub(r'[\\/:*?"<>|]', "_", f"{track.performer} - {track.title}".strip(" -"))
             with track.path.open("rb") as audio:
@@ -219,13 +234,14 @@ async def _download_and_upload(bot, key: str, upload_chat_id: int) -> tuple[str,
                     title=track.title,
                     performer=track.performer or None,
                     duration=track.duration,
+                    thumbnail=track.thumbnail.read_bytes() if track.thumbnail else None,
                     filename=f"{filename[:120]}.mp3",
                     write_timeout=300,
                     read_timeout=60,
                 )
 
     cache.set(key, message.audio.file_id)
-    log.info("Uploaded %s (%s)", key, track.title)
+    log.info("Uploaded %s (%s - %s, tags from %s)", key, track.performer, track.title, track.provider)
     return message.audio.file_id, message.message_id
 
 

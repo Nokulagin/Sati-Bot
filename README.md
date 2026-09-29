@@ -33,6 +33,23 @@ cp .env.example .env   # then fill in BOT_TOKEN
 Keep yt-dlp up to date (`pip install -U yt-dlp`). YouTube changes often, and
 old versions of yt-dlp stop working.
 
+## Tags & covers
+
+After downloading, the bot works out the artist and title from the video,
+removing noise like "(Official Video)" or "[Lyrics]", and looks the song up in
+**iTunes**, then **Deezer**, then **MusicBrainz**. The first confident match
+(same title, a shared artist name, length within 10 s) provides the title,
+artist, album, album artist, year, genre, track number and a square cover of up
+to 1000 px. These are written into the MP3 with mutagen.
+
+If nothing matches (live versions, covers, remixes the databases don't have),
+the MP3 gets the cleaned-up YouTube title and the video thumbnail cropped to a
+square. Lookup providers live in `metadata.py` and follow the same plug-in
+pattern as `sources.py`.
+
+Tracks uploaded before this feature keep their old tags. Delete
+`file_ids.json` to re-download them with the new tags.
+
 ## Adding a platform
 
 Platforms live in `sources.py`. To add one, subclass `Source`, give it a short

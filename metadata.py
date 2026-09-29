@@ -1,0 +1,402 @@
+"""Look up proper tags (artist, album, cover…) for a downloaded track and write them to the MP3.
+
+Providers are tried in order (iTunes → Deezer → MusicBrainz); the first confident
+match wins. Without a match the file gets cleaned-up YouTube info instead.
+To add a provider, subclass ``Provider`` and add it to ``PROVIDERS``.
+
+Everything here is blocking; the bot calls ``enrich`` from a worker thread.
+"""
+
+import logging
+import os
+import re
+import subprocess
+import threading
+import time
+import unicodedata
+from dataclasses import dataclass
+from difflib import SequenceMatcher
+from pathlib import Path
+
+import httpx
+from mutagen.id3 import APIC, ID3, TALB, TCON, TDRC, TIT2, TPE1, TPE2, TRCK
+
+from sources import clean_artist
+
+log = logging.getLogger("music-bot.metadata")
+
+http = httpx.Client(timeout=5, follow_redirects=True, headers={"User-Agent": "sati-bot/1.0"})
+
+
+@dataclass
+class TrackMeta:
+    title: str
+    artist: str
+    album: str | None = None
+    album_artist: str | None = None
+    year: str | None = None
+    genre: str | None = None
+    track_number: int | None = None
+    cover_url: str | None = None
+    provider: str = "YouTube"
+
+
+@dataclass
+class Tagged:
+    title: str
+    performer: str
+    thumbnail: Path | None  # small JPEG for Telegram's audio preview
+    provider: str
+
+
+# --------------------------------------------------------------------------- #
+# Guessing artist/title from the YouTube video
+# --------------------------------------------------------------------------- #
+
+NOISE_WORDS = (
+    r"official|video|audio|lyrics?|lyric video|visuali[sz]er|hd|hq|4k|8k|mv|m/v|"
+    r"remaster(?:ed)?|music video|clip|explicit|клип|премьера|текст|аудио|official video|"
+    r"релиз|хита?|новинка|трек"
+)
+NOISE_BRACKETS = re.compile(rf"\s*[(\[【「][^)\]】」]*\b(?:{NOISE_WORDS})\b[^)\]】」]*[)\]】」]", re.I)
+DASH = re.compile(r"\s+[-–—]\s+")
+
+
+def clean_title(title: str) -> str:
+    title = NOISE_BRACKETS.sub("", title)
+    title = re.sub(r"\s*[|｜].*$", "", title)  # "Song | Channel promo"
+    title = re.sub(r"\s*#\S+", "", title)  # hashtags
+    return title.strip(" \"'«»“”")
+
+
+def guess_from_youtube(info: dict) -> tuple[str, str]:
+    """Best guess of (artist, title) from yt-dlp's info for the video."""
+    if info.get("track") and info.get("artist"):
+        # YouTube Music / "Artist - Topic" uploads come with proper fields.
+        return info["artist"], info["track"]
+
+    title = clean_title(info.get("title") or "")
+    parts = DASH.split(title, maxsplit=1)
+    if len(parts) == 2 and all(parts):
+        return parts[0].strip(), parts[1].strip(" \"'«»“”")
+    return clean_artist(info.get("channel") or info.get("uploader")), title
+
+
+# --------------------------------------------------------------------------- #
+# Matching
+# --------------------------------------------------------------------------- #
+
+VERSION_WORDS = re.compile(r"\b(remix|live|acoustic|instrumental|cover|slowed|sped up|nightcore|karaoke)\b", re.I)
+
+
+def _normalize(text: str, drop_brackets: bool = False) -> str:
+    text = unicodedata.normalize("NFKC", text or "").lower()
+    text = text.replace("ё", "е")
+    if drop_brackets:
+        text = re.sub(r"[(\[].*?[)\]]", " ", text)
+    text = re.sub(r"\b(feat|ft|featuring)\b\.?.*$", " ", text)
+    text = re.sub(r"[^\w\s]", " ", text)
+    return " ".join(text.split())
+
+
+ARTIST_SEPARATORS = re.compile(r"\s*(?:,|&|\+|/|;|\bx\b|\bvs\.?|\band\b|\bи\b|\bfeat\.?|\bft\.?|\bfeaturing\b)\s*", re.I)
+
+
+def _artist_names(text: str) -> set[str]:
+    names = (_normalize(part) for part in ARTIST_SEPARATORS.split(text or ""))
+    return {name for name in names if name}
+
+
+def _similar(a: str, b: str) -> float:
+    return SequenceMatcher(None, a, b).ratio()
+
+
+def match_score(meta: TrackMeta, duration: int | None, artist: str, title: str, cand_duration: int | None) -> float:
+    """0 if ``meta`` isn't the same recording as the guess, otherwise a score (higher is better)."""
+    want_title = _normalize(title, drop_brackets=True)
+    got_title = _normalize(meta.title, drop_brackets=True)
+    title_score = _similar(want_title, got_title)
+    if title_score < 0.8:
+        return 0
+
+    # A remix/live/etc. must match the same kind of version.
+    if set(VERSION_WORDS.findall(title.lower())) != set(VERSION_WORDS.findall(meta.title.lower())):
+        return 0
+
+    # Collaborations are credited in any order ("A & B" vs "B, A"), so compare individual names.
+    want_names, got_names = _artist_names(artist), _artist_names(meta.artist)
+    if want_names & got_names:
+        artist_score = 1.0
+    else:
+        artist_score = _similar(_normalize(artist), _normalize(meta.artist))
+        if artist_score < 0.7:
+            return 0
+
+    if duration and cand_duration and abs(duration - cand_duration) > 10:
+        return 0
+    return title_score + artist_score
+
+
+# --------------------------------------------------------------------------- #
+# Providers
+# --------------------------------------------------------------------------- #
+
+
+class Provider:
+    name: str
+
+    def lookup(self, artist: str, title: str, duration: int | None) -> TrackMeta | None:
+        raise NotImplementedError
+
+    @staticmethod
+    def best(candidates, artist: str, title: str, duration: int | None) -> tuple[TrackMeta, object] | None:
+        """Pick the best-matching (TrackMeta, raw) pair from (TrackMeta, raw, candidate_duration) items."""
+        scored = [(match_score(m, duration, artist, title, d), m, raw) for m, raw, d in candidates]
+        scored = [s for s in scored if s[0] > 0]
+        if not scored:
+            return None
+        _, meta, raw = max(scored, key=lambda s: s[0])
+        return meta, raw
+
+
+class ITunes(Provider):
+    name = "iTunes"
+
+    def lookup(self, artist, title, duration):
+        resp = http.get(
+            "https://itunes.apple.com/search",
+            params={"term": f"{artist} {title}", "entity": "song", "limit": 10},
+        )
+        resp.raise_for_status()
+        candidates = []
+        for r in resp.json().get("results", []):
+            meta = TrackMeta(
+                title=r.get("trackName", ""),
+                artist=r.get("artistName", ""),
+                album=r.get("collectionName"),
+                album_artist=r.get("collectionArtistName") or r.get("artistName"),
+                year=(r.get("releaseDate") or "")[:4] or None,
+                genre=r.get("primaryGenreName"),
+                track_number=r.get("trackNumber"),
+                cover_url=(r.get("artworkUrl100") or "").replace("100x100bb", "1000x1000bb") or None,
+                provider=self.name,
+            )
+            millis = r.get("trackTimeMillis")
+            candidates.append((meta, r, millis // 1000 if millis else None))
+        found = self.best(candidates, artist, title, duration)
+        return found[0] if found else None
+
+
+class Deezer(Provider):
+    name = "Deezer"
+
+    def lookup(self, artist, title, duration):
+        resp = http.get("https://api.deezer.com/search", params={"q": f"{artist} {title}", "limit": 10})
+        resp.raise_for_status()
+        candidates = []
+        for r in resp.json().get("data", []):
+            meta = TrackMeta(
+                title=r.get("title", ""),
+                artist=(r.get("artist") or {}).get("name", ""),
+                album=(r.get("album") or {}).get("title"),
+                cover_url=(r.get("album") or {}).get("cover_xl"),
+                provider=self.name,
+            )
+            candidates.append((meta, r, r.get("duration")))
+        found = self.best(candidates, artist, title, duration)
+        if not found:
+            return None
+
+        meta, raw = found
+        # Search results lack genre, year and track number; fetch them for the winner only.
+        try:
+            album = http.get(f"https://api.deezer.com/album/{raw['album']['id']}").json()
+            meta.album_artist = (album.get("artist") or {}).get("name") or meta.artist
+            meta.year = (album.get("release_date") or "")[:4] or None
+            genres = (album.get("genres") or {}).get("data") or []
+            meta.genre = genres[0]["name"] if genres else None
+            meta.track_number = http.get(f"https://api.deezer.com/track/{raw['id']}").json().get("track_position")
+        except (httpx.HTTPError, KeyError, ValueError) as exc:
+            log.info("Deezer details unavailable for %s: %s", raw.get("id"), exc)
+        return meta
+
+
+class MusicBrainz(Provider):
+    name = "MusicBrainz"
+    _lock = threading.Lock()
+    _last_request = 0.0
+
+    def _get(self, url: str, **params) -> httpx.Response:
+        # MusicBrainz allows one request per second per client.
+        with self._lock:
+            wait = 1.0 - (time.monotonic() - MusicBrainz._last_request)
+            if wait > 0:
+                time.sleep(wait)
+            MusicBrainz._last_request = time.monotonic()
+            # MusicBrainz asks clients to include a way to contact them.
+            contact = os.getenv("MUSICBRAINZ_CONTACT", "").strip()
+            agent = f"sati-bot/1.0 ( {contact} )" if contact else "sati-bot/1.0"
+            return http.get(url, params=params, headers={"User-Agent": agent})
+
+    def lookup(self, artist, title, duration):
+        def phrase(text: str) -> str:
+            return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+        # Artist words are ORed so "OTURRO, 5opka" still finds "OTURRO & 5opka".
+        artist_words = " ".join(re.sub(r'[+\-&|!(){}\[\]^"~*?:\\/,]', " ", artist).split())
+        resp = self._get(
+            "https://musicbrainz.org/ws/2/recording",
+            query=f"recording:{phrase(title)} AND artist:({artist_words})",
+            fmt="json",
+            limit=15,
+        )
+        resp.raise_for_status()
+        wants_live = "live" in title.lower()
+        candidates = []
+        for r in resp.json().get("recordings", []):
+            # Concert recordings share the song's title; MusicBrainz marks them in the disambiguation.
+            if not wants_live and "live" in (r.get("disambiguation") or "").lower():
+                continue
+            release = self._pick_release(r.get("releases") or [])
+            if release is None:
+                continue
+            credit = "".join(c.get("name", "") + c.get("joinphrase", "") for c in r.get("artist-credit", []))
+            track_number = next(
+                (
+                    int(t["number"])
+                    for medium in release.get("media") or []
+                    for t in medium.get("track") or []
+                    if str(t.get("number", "")).isdigit()
+                ),
+                None,
+            )
+            meta = TrackMeta(
+                title=r.get("title", ""),
+                artist=credit,
+                album=release.get("title"),
+                album_artist="".join(
+                    c.get("name", "") + c.get("joinphrase", "") for c in release.get("artist-credit") or []
+                ) or credit,
+                year=(r.get("first-release-date") or release.get("date") or "")[:4] or None,
+                track_number=track_number,
+                cover_url=f"https://coverartarchive.org/release/{release['id']}/front-500",
+                provider=self.name,
+            )
+            length = r.get("length")
+            candidates.append((meta, r, length // 1000 if length else None))
+        found = self.best(candidates, artist, title, duration)
+        return found[0] if found else None
+
+    @staticmethod
+    def _pick_release(releases: list[dict]) -> dict | None:
+        """The earliest official studio album (or single/EP); None if there are only bootlegs/live releases."""
+        type_rank = {"Album": 0, "Single": 1, "EP": 2}
+
+        def usable(rel: dict) -> bool:
+            group = rel.get("release-group") or {}
+            return (
+                rel.get("status") == "Official"
+                and group.get("primary-type") in type_rank
+                and not {"Live", "Compilation", "Soundtrack", "Remix", "DJ-mix"} & set(group.get("secondary-types") or [])
+            )
+
+        good = [rel for rel in releases if usable(rel) and rel.get("id")]
+        if not good:
+            return None
+        return min(
+            good,
+            key=lambda rel: (
+                type_rank[rel["release-group"]["primary-type"]],
+                rel.get("date") or "9999",
+            ),
+        )
+
+
+PROVIDERS: list[Provider] = [ITunes(), Deezer(), MusicBrainz()]
+
+
+def find_metadata(artist: str, title: str, duration: int | None) -> TrackMeta | None:
+    for provider in PROVIDERS:
+        try:
+            if meta := provider.lookup(artist, title, duration):
+                return meta
+        except (httpx.HTTPError, ValueError) as exc:
+            log.warning("%s lookup failed for %r - %r: %s", provider.name, artist, title, exc)
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# Cover art and tag writing
+# --------------------------------------------------------------------------- #
+
+
+def _ffmpeg_square(src: Path, dst: Path, size: int, quality: int) -> bool:
+    """Center-crop ``src`` to a square JPEG at most ``size`` px wide."""
+    result = subprocess.run(
+        [
+            "ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
+            "-vf", f"crop='min(iw,ih)':'min(iw,ih)',scale='min({size},iw)':-2",
+            "-frames:v", "1", "-q:v", str(quality), str(dst),
+        ],
+        capture_output=True,
+    )
+    return result.returncode == 0 and dst.exists()
+
+
+def _download(url: str, dst: Path) -> bool:
+    try:
+        resp = http.get(url)
+        resp.raise_for_status()
+    except httpx.HTTPError as exc:
+        log.info("Cover download failed (%s): %s", url, exc)
+        return False
+    dst.write_bytes(resp.content)
+    return True
+
+
+def _write_tags(mp3: Path, meta: TrackMeta, cover: Path | None) -> None:
+    tags = ID3()
+    tags.add(TIT2(encoding=3, text=meta.title))
+    tags.add(TPE1(encoding=3, text=meta.artist))
+    if meta.album:
+        tags.add(TALB(encoding=3, text=meta.album))
+    if meta.album_artist:
+        tags.add(TPE2(encoding=3, text=meta.album_artist))
+    if meta.year:
+        tags.add(TDRC(encoding=3, text=meta.year))
+    if meta.genre:
+        tags.add(TCON(encoding=3, text=meta.genre))
+    if meta.track_number:
+        tags.add(TRCK(encoding=3, text=str(meta.track_number)))
+    if cover:
+        tags.add(APIC(encoding=3, mime="image/jpeg", type=3, desc="Cover", data=cover.read_bytes()))
+    # ID3v2.3 is what most players (Windows, car stereos) read reliably.
+    tags.save(mp3, v2_version=3)
+
+
+def enrich(mp3: Path, info: dict, youtube_thumbnail: Path | None, workdir: Path) -> Tagged:
+    """Tag ``mp3`` with the best metadata we can find and return what Telegram should show."""
+    artist, title = guess_from_youtube(info)
+    duration = int(info["duration"]) if info.get("duration") else None
+
+    meta = find_metadata(artist, title, duration) if artist and title else None
+    if meta is None:
+        meta = TrackMeta(title=title or info.get("title") or "Unknown title", artist=artist)
+    log.info("Tags for %s from %s: %s - %s (%s)", info.get("id"), meta.provider, meta.artist, meta.title, meta.album)
+
+    source_image = None
+    if meta.cover_url and _download(meta.cover_url, workdir / "cover_src"):
+        source_image = workdir / "cover_src"
+    elif youtube_thumbnail and youtube_thumbnail.exists():
+        source_image = youtube_thumbnail
+
+    cover = thumb = None
+    if source_image:
+        if _ffmpeg_square(source_image, workdir / "cover.jpg", 1000, 2):
+            cover = workdir / "cover.jpg"
+        # Telegram wants a JPEG thumbnail of at most 320x320 and 200 KB.
+        if _ffmpeg_square(source_image, workdir / "thumb.jpg", 320, 5) and (workdir / "thumb.jpg").stat().st_size < 200_000:
+            thumb = workdir / "thumb.jpg"
+
+    _write_tags(mp3, meta, cover)
+    return Tagged(title=meta.title, performer=meta.artist, thumbnail=thumb, provider=meta.provider)
