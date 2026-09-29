@@ -68,6 +68,9 @@ INLINE_DEBOUNCE_SECONDS = 0.7
 PAGE_SIZE = 5
 MAX_PAGES = 10
 MEDIA_GROUP_SIZE = 10  # Telegram's limit per album message
+# Telegram rejects an upload request much above 50 MB in total ("Request Entity Too Large"),
+# so a group of 10 MP3s can't always be uploaded in one go.
+GROUP_UPLOAD_LIMIT = 45 * 1024 * 1024
 MAX_ALTERNATIVES = 3  # other uploads tried when a track can't be downloaded
 INLINE_ALBUMS = 3  # albums shown above the tracks in inline results
 
@@ -446,6 +449,47 @@ def album_order(results: list[AlbumResult], use_catalog: bool) -> list[AlbumResu
     return sorted(results, key=lambda r: r.item.position)
 
 
+async def upload_single(bot, chat_id: int, d: Download) -> tuple[str, int]:
+    """Upload one track on its own; returns (file_id, message_id)."""
+    with d.path.open("rb") as audio:
+        message = await bot.send_audio(
+            chat_id=chat_id,
+            audio=audio,
+            title=d.title,
+            performer=d.performer or None,
+            duration=d.duration,
+            thumbnail=d.thumbnail.read_bytes() if d.thumbnail else None,
+            filename=audio_filename(d),
+            disable_notification=True,
+            write_timeout=300,
+            read_timeout=60,
+        )
+    return message.audio.file_id, message.message_id
+
+
+async def fit_group_upload(bot, chat_id: int, chunk: list["AlbumResult"]) -> list[int]:
+    """Make a media group small enough to upload in one request.
+
+    While the files still to upload add up to more than GROUP_UPLOAD_LIMIT, the largest is uploaded
+    on its own first (to the cache chat, or else to this chat) and joins the group by file_id.
+    Returns ids of messages in this chat to delete once the group has been sent.
+    """
+    pending = sorted((r for r in chunk if not r.file_id), key=lambda r: r.download.path.stat().st_size, reverse=True)
+    total = sum(r.download.path.stat().st_size for r in pending)
+    scratch = []
+    for r in pending:
+        if total <= GROUP_UPLOAD_LIMIT:
+            break
+        target = CACHE_CHAT_ID or chat_id
+        r.file_id, message_id = await upload_single(bot, target, r.download)
+        total -= r.download.path.stat().st_size
+        if r.item.cache_key:
+            cache.set(r.item.cache_key, r.file_id)
+        if target == chat_id:
+            scratch.append(message_id)
+    return scratch
+
+
 async def deliver_album(
     context: ContextTypes.DEFAULT_TYPE, chat_id: int, heading: str, items: list[AlbumItem], status
 ) -> tuple[int, int]:
@@ -484,6 +528,7 @@ async def deliver_album(
         await status.edit_text(f"{heading}\n📤 Sending {len(ordered)} tracks…", parse_mode=ParseMode.HTML)
         for start in range(0, len(ordered), MEDIA_GROUP_SIZE):
             chunk = ordered[start : start + MEDIA_GROUP_SIZE]
+            scratch = await fit_group_upload(context.bot, chat_id, chunk)
             media = []
             for r in chunk:
                 if r.file_id:
@@ -506,6 +551,12 @@ async def deliver_album(
             for r, message in zip(chunk, messages):
                 if r.download and r.item.cache_key and message.audio:
                     cache.set(r.item.cache_key, message.audio.file_id)
+            # Lone uploads that went to the user's chat only served to get file_ids.
+            for message_id in scratch:
+                try:
+                    await context.bot.delete_message(chat_id, message_id)
+                except TelegramError:
+                    pass
 
     summary = f"{heading}\n✅ Sent {len(ordered)}/{total} tracks."
     if failed:
