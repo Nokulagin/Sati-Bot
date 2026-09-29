@@ -1,9 +1,12 @@
-"""Telegram bot that finds songs and sends them as MP3 using yt-dlp.
+"""Telegram bot that finds songs and albums and sends them as MP3 using yt-dlp.
 
-Platforms to search live in sources.py (YouTube for now).
+Platforms live in sources.py: YouTube is the main source, SoundCloud the
+fallback when YouTube has nothing or a download fails.
 
-Two ways to use it:
+Ways to use it:
   * Private chat: send a song name (or a track link), pick a result, get the MP3.
+    Switch the results to albums, use /album, or paste a playlist/album/set link
+    to get a whole album, sent in groups of 10 sorted by track number.
   * Inline mode: type "@YourBot song name" in any chat, pick a result, and the
     placeholder message is replaced with the audio once it has been downloaded.
 """
@@ -33,7 +36,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import Forbidden, TelegramError
+from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -45,8 +48,9 @@ from telegram.ext import (
     filters,
 )
 
-from metadata import enrich
-from sources import SOURCES, Track, find_link, resolve, search_all
+from albums import Album, album_tracks, find_uploads, search_albums
+from metadata import TrackMeta, enrich, guess_artist_title
+from sources import SOURCES, Track, find_collection, find_link, known_track, playlist_tracks, resolve, search_all
 
 load_dotenv()
 
@@ -54,12 +58,15 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 CACHE_CHAT_ID = int(os.environ["CACHE_CHAT_ID"]) if os.getenv("CACHE_CHAT_ID") else None
 MAX_DURATION = int(os.getenv("MAX_DURATION", "1200"))
 MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "2"))
+MAX_ALBUM_TRACKS = int(os.getenv("MAX_ALBUM_TRACKS", "40"))
 CACHE_FILE = Path(os.getenv("CACHE_FILE", "file_ids.json"))
 
 TELEGRAM_UPLOAD_LIMIT = 50 * 1024 * 1024
 INLINE_DEBOUNCE_SECONDS = 0.7
 PAGE_SIZE = 5
 MAX_PAGES = 10
+MEDIA_GROUP_SIZE = 10  # Telegram's limit per album message
+MAX_ALTERNATIVES = 3  # other uploads tried when a track can't be downloaded
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -70,6 +77,10 @@ class TrackError(Exception):
     """A user-facing reason why a track can't be delivered."""
 
 
+class Unavailable(Exception):
+    """This particular upload can't be downloaded (blocked, DRM, preview only…); another upload might work."""
+
+
 @dataclass
 class Download:
     path: Path
@@ -78,6 +89,9 @@ class Download:
     duration: int | None
     thumbnail: Path | None
     provider: str
+    album: str | None
+    track_number: int | None
+    disc_number: int | None
 
 
 def fmt_duration(seconds: int | None) -> str:
@@ -86,6 +100,10 @@ def fmt_duration(seconds: int | None) -> str:
     minutes, secs = divmod(int(seconds), 60)
     hours, minutes = divmod(minutes, 60)
     return f"{hours}:{minutes:02}:{secs:02}" if hours else f"{minutes}:{secs:02}"
+
+
+def shorten(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 # --------------------------------------------------------------------------- #
@@ -124,7 +142,7 @@ track_locks: dict[str, asyncio.Lock] = {}
 
 
 def search_tracks(query: str, count: int) -> list[Track]:
-    """Search all sources, dropping tracks too long to send."""
+    """Search the sources (fallback order), dropping tracks too long to send."""
     return [t for t in search_all(query, count) if not (t.duration and t.duration > MAX_DURATION)]
 
 
@@ -137,9 +155,10 @@ def _reject_unsuitable(info: dict, *, incomplete: bool) -> str | None:
     return None
 
 
-def download_audio(url: str, workdir: str) -> Download:
+def download_audio(url: str, workdir: str, meta: TrackMeta | None = None) -> Download:
     opts = {
-        "format": "bestaudio/best",
+        # SoundCloud offers 30-second "preview" formats for some tracks; never take those.
+        "format": "bestaudio[format_id!*=preview]/best[format_id!*=preview]",
         "outtmpl": str(Path(workdir) / "%(id)s.%(ext)s"),
         "noplaylist": True,
         "quiet": True,
@@ -152,8 +171,11 @@ def download_audio(url: str, workdir: str) -> Download:
             {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"},
         ],
     }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+    except yt_dlp.utils.DownloadError as exc:
+        raise Unavailable(str(exc)) from exc
 
     downloads = info.get("requested_downloads")
     if not downloads:
@@ -169,7 +191,7 @@ def download_audio(url: str, workdir: str) -> Download:
         (Path(t["filepath"]) for t in info.get("thumbnails") or [] if t.get("filepath")),
         None,
     )
-    tagged = enrich(path, info, thumbnail, Path(workdir))
+    tagged = enrich(path, info, thumbnail, Path(workdir), meta)
     return Download(
         path=path,
         title=tagged.title,
@@ -177,11 +199,101 @@ def download_audio(url: str, workdir: str) -> Download:
         duration=int(info["duration"]) if info.get("duration") else None,
         thumbnail=tagged.thumbnail,
         provider=tagged.provider,
+        album=tagged.album,
+        track_number=tagged.track_number,
+        disc_number=tagged.disc_number,
     )
 
 
 # --------------------------------------------------------------------------- #
-# Download + upload, deduplicated per track
+# Fetching a track, with fallback to other uploads of the same song
+# --------------------------------------------------------------------------- #
+
+
+async def try_download(key: str, workdir: Path, meta: TrackMeta | None = None) -> Download:
+    """Download one upload. Raises Unavailable if this upload can't be had."""
+    resolved = resolve(key)
+    if resolved is None:
+        raise Unavailable(f"unknown source in {key}")
+    source, track_id = resolved
+
+    for attempt in (1, 2):
+        # A fresh folder per attempt: enrich() uses fixed file names for covers.
+        attempt_dir = tempfile.mkdtemp(dir=workdir)
+        try:
+            return await asyncio.to_thread(download_audio, source.track_url(track_id), attempt_dir, meta)
+        except Unavailable as exc:
+            # YouTube sometimes answers 403 for a moment; a second try usually works.
+            if attempt == 1 and "403" in str(exc):
+                log.info("Got 403 for %s, retrying once", key)
+                continue
+            log.info("%s unavailable: %s", key, str(exc)[:200])
+            raise
+
+
+async def candidate_uploads(
+    artist: str, title: str, duration: int | None, exclude: set[str], first_avoid: str | None = None
+):
+    """Yield matching uploads of a song, source by source (searching lazily).
+
+    Sources go in priority order; ``first_avoid`` (the source that just failed) is moved to the end.
+    """
+    order = [s for s in SOURCES.values() if s.key != first_avoid] + [s for s in SOURCES.values() if s.key == first_avoid]
+    for source in order:
+        for track in await asyncio.to_thread(find_uploads, artist, title, duration, exclude, [source]):
+            yield track
+
+
+def _basic_info(url: str) -> dict | None:
+    """Title/uploader/duration without choosing a format (works for preview-only uploads). Blocking."""
+    try:
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+            return ydl.extract_info(url, download=False, process=False)
+    except yt_dlp.utils.DownloadError:
+        return None  # e.g. DRM-protected: nothing to learn from it
+
+
+async def describe(key: str) -> tuple[str, str, int | None] | None:
+    """(artist, title, duration) of a track, for finding other uploads of the same song."""
+    if track := known_track(key):
+        info = {"title": track.title, "channel": track.artist, "duration": track.duration}
+    elif (resolved := resolve(key)) and (raw := await asyncio.to_thread(_basic_info, resolved[0].track_url(resolved[1]))):
+        info = {"title": raw.get("title"), "channel": raw.get("artist") or raw.get("uploader"), "duration": raw.get("duration")}
+    else:
+        return None
+    artist, title = guess_artist_title(info)
+    duration = info.get("duration")
+    # A preview-only upload reports the 30-second clip's length, not the song's.
+    duration = int(duration) if duration and duration > 31 else None
+    return (artist, title, duration) if artist and title else None
+
+
+async def fetch(key: str, workdir: Path, meta: TrackMeta | None = None) -> Download:
+    """Download a track; if that upload is unavailable, download another upload of the same song."""
+    try:
+        return await try_download(key, workdir, meta)
+    except Unavailable:
+        pass
+
+    song = await describe(key)
+    if song:
+        artist, title, duration = song
+        tried = 0
+        async for alt in candidate_uploads(artist, title, duration, exclude={key}, first_avoid=key.partition(":")[0]):
+            if tried == MAX_ALTERNATIVES:
+                break
+            tried += 1
+            try:
+                download = await try_download(alt.key, workdir, meta)
+            except Unavailable:
+                continue
+            log.info("Used %s (%s: %s) instead of %s", alt.key, alt.source_name, alt.title, key)
+            return download
+    raise TrackError("I couldn't download this track or find another upload of it — try another result.")
+
+
+# --------------------------------------------------------------------------- #
+# Single track: download + upload, deduplicated per track
 # --------------------------------------------------------------------------- #
 
 
@@ -206,27 +318,15 @@ async def get_file_id(bot, key: str, upload_chat_id: int) -> tuple[str, int | No
         track_locks.pop(key, None)
 
 
-async def _download_and_upload(bot, key: str, upload_chat_id: int) -> tuple[str, int]:
-    resolved = resolve(key)
-    if resolved is None:
-        raise TrackError("This track comes from a source the bot no longer supports.")
-    source, track_id = resolved
+def audio_filename(track: Download) -> str:
+    name = re.sub(r'[\\/:*?"<>|]', "_", f"{track.performer} - {track.title}".strip(" -"))
+    return f"{name[:120]}.mp3"
 
+
+async def _download_and_upload(bot, key: str, upload_chat_id: int) -> tuple[str, int]:
     async with download_slots:
         with tempfile.TemporaryDirectory(prefix="music-bot-") as workdir:
-            for attempt in (1, 2):
-                try:
-                    track = await asyncio.to_thread(download_audio, source.track_url(track_id), workdir)
-                    break
-                except yt_dlp.utils.DownloadError as exc:
-                    # YouTube sometimes answers 403 for a moment; a second try usually works.
-                    if attempt == 1 and "403" in str(exc):
-                        log.info("Got 403 for %s, retrying once", key)
-                        continue
-                    log.warning("yt-dlp failed for %s: %s", key, exc)
-                    raise TrackError(f"{source.name} refused to give this track. Try another result.") from exc
-
-            filename = re.sub(r'[\\/:*?"<>|]', "_", f"{track.performer} - {track.title}".strip(" -"))
+            track = await fetch(key, Path(workdir))
             with track.path.open("rb") as audio:
                 message = await bot.send_audio(
                     chat_id=upload_chat_id,
@@ -235,27 +335,215 @@ async def _download_and_upload(bot, key: str, upload_chat_id: int) -> tuple[str,
                     performer=track.performer or None,
                     duration=track.duration,
                     thumbnail=track.thumbnail.read_bytes() if track.thumbnail else None,
-                    filename=f"{filename[:120]}.mp3",
+                    filename=audio_filename(track),
                     write_timeout=300,
                     read_timeout=60,
                 )
 
+    # Cached under the picked key even if another upload was used, so a repeat is instant.
     cache.set(key, message.audio.file_id)
     log.info("Uploaded %s (%s - %s, tags from %s)", key, track.performer, track.title, track.provider)
     return message.audio.file_id, message.message_id
 
 
 # --------------------------------------------------------------------------- #
-# Private-chat mode
+# Albums and playlists: download everything, send in groups of 10 by track number
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class AlbumItem:
+    label: str  # shown in the "not found" list
+    position: int  # order in the album/playlist
+    key: str | None = None  # playlist entry: a specific upload
+    meta: TrackMeta | None = None  # catalog track: known tags, upload still to be found
+    cache_key: str | None = None
+
+
+@dataclass
+class AlbumResult:
+    item: AlbumItem
+    download: Download | None = None
+    file_id: str | None = None  # already on Telegram (from the cache)
+    error: str | None = None
+
+
+async def fetch_album_item(item: AlbumItem, root: Path) -> AlbumResult:
+    if item.cache_key and (file_id := cache.get(item.cache_key)):
+        return AlbumResult(item, file_id=file_id)
+
+    async with download_slots:
+        workdir = Path(tempfile.mkdtemp(dir=root))
+        try:
+            if item.key:
+                return AlbumResult(item, download=await fetch(item.key, workdir))
+            # Catalog track: try matching uploads (YouTube first, then SoundCloud) until one works.
+            meta = item.meta
+            tried = 0
+            async for upload in candidate_uploads(meta.artist, meta.title, meta.duration, exclude=set()):
+                if tried == MAX_ALTERNATIVES * 2:
+                    break
+                tried += 1
+                try:
+                    return AlbumResult(item, download=await try_download(upload.key, workdir, meta))
+                except Unavailable:
+                    continue
+            return AlbumResult(item, error="not found")
+        except TrackError as exc:
+            return AlbumResult(item, error=str(exc))
+        except Exception:
+            log.exception("Album track %r failed", item.label)
+            return AlbumResult(item, error="failed")
+
+
+def album_order(results: list[AlbumResult], use_catalog: bool) -> list[AlbumResult]:
+    """Sort by (disc, track) from the tags; for playlists only if all tracks share one album."""
+    if use_catalog:
+        return sorted(results, key=lambda r: ((r.item.meta.disc_number or 1), r.item.meta.track_number or 0))
+
+    downloads = [r.download for r in results]
+    same_album = (
+        all(d is not None and d.album and d.track_number for d in downloads)
+        and len({d.album for d in downloads}) == 1
+    )
+    if same_album:
+        return sorted(results, key=lambda r: (r.download.disc_number or 1, r.download.track_number))
+    return sorted(results, key=lambda r: r.item.position)
+
+
+async def deliver_album(
+    context: ContextTypes.DEFAULT_TYPE, chat_id: int, heading: str, items: list[AlbumItem], status
+) -> None:
+    total = len(items)
+    done = 0
+    last_edit = 0.0
+
+    async def progress(force: bool = False) -> None:
+        nonlocal last_edit
+        if not force and time.monotonic() - last_edit < 2:
+            return  # Telegram limits how often a message can be edited
+        last_edit = time.monotonic()
+        try:
+            await status.edit_text(f"{heading}\n⏳ Downloading {done}/{total}…", parse_mode=ParseMode.HTML)
+        except BadRequest:
+            pass  # "message is not modified"
+
+    async def run(item: AlbumItem) -> AlbumResult:
+        nonlocal done
+        result = await fetch_album_item(item, root)
+        done += 1
+        await progress()
+        return result
+
+    await progress(force=True)
+    with tempfile.TemporaryDirectory(prefix="music-bot-album-") as root_dir:
+        root = Path(root_dir)
+        results = await asyncio.gather(*(run(item) for item in items))
+
+        ready = [r for r in results if r.download or r.file_id]
+        failed = [r for r in results if not (r.download or r.file_id)]
+        ordered = album_order(ready, use_catalog=any(r.item.meta for r in ready))
+
+        await status.edit_text(f"{heading}\n📤 Sending {len(ordered)} tracks…", parse_mode=ParseMode.HTML)
+        for start in range(0, len(ordered), MEDIA_GROUP_SIZE):
+            chunk = ordered[start : start + MEDIA_GROUP_SIZE]
+            media = []
+            for r in chunk:
+                if r.file_id:
+                    media.append(InputMediaAudio(media=r.file_id))
+                    continue
+                d = r.download
+                media.append(
+                    InputMediaAudio(
+                        media=d.path.read_bytes(),
+                        filename=audio_filename(d),
+                        title=d.title,
+                        performer=d.performer or None,
+                        duration=d.duration,
+                        thumbnail=d.thumbnail.read_bytes() if d.thumbnail else None,
+                    )
+                )
+            messages = await context.bot.send_media_group(
+                chat_id, media, write_timeout=600, read_timeout=120, connect_timeout=30
+            )
+            for r, message in zip(chunk, messages):
+                if r.download and r.item.cache_key and message.audio:
+                    cache.set(r.item.cache_key, message.audio.file_id)
+
+    summary = f"{heading}\n✅ Sent {len(ordered)}/{total} tracks."
+    if failed:
+        summary += "\nNot found: " + ", ".join(html.escape(shorten(r.item.label, 40)) for r in failed)
+    await status.edit_text(summary, parse_mode=ParseMode.HTML)
+
+
+async def run_album_job(update: Update, context: ContextTypes.DEFAULT_TYPE, loader) -> None:
+    """Run one album/playlist download for this user; ``loader`` returns (heading, items)."""
+    chat_id = update.effective_chat.id
+    if context.user_data.get("album_busy"):
+        await context.bot.send_message(chat_id, "⏳ Wait for the current album to finish first.")
+        return
+
+    context.user_data["album_busy"] = True
+    status = await context.bot.send_message(chat_id, "💿 Loading the track list…")
+    try:
+        heading, items = await loader()
+        if not items:
+            await status.edit_text("😕 I couldn't find any tracks there.")
+            return
+        await deliver_album(context, chat_id, heading, items[:MAX_ALBUM_TRACKS], status)
+    except Exception:
+        log.exception("Album job failed")
+        await status.edit_text("❌ Something went wrong while downloading this album.")
+    finally:
+        context.user_data["album_busy"] = False
+
+
+def catalog_album_loader(album_id: str):
+    async def load():
+        album, metas = await asyncio.to_thread(album_tracks, album_id)
+        heading = f"💿 <b>{html.escape(album.title)}</b> — {html.escape(album.artist)}"
+        if album.year:
+            heading += f" ({album.year})"
+        items = [
+            AlbumItem(
+                label=m.title,
+                position=i,
+                meta=m,
+                # Keyed by album position, so the whole album re-sends from cache next time.
+                cache_key=f"itunes:{album_id}:{m.disc_number or 1}-{m.track_number or i}",
+            )
+            for i, m in enumerate(metas)
+        ]
+        return heading, items
+
+    return load
+
+
+def playlist_loader(url: str):
+    async def load():
+        title, tracks = await asyncio.to_thread(playlist_tracks, url, MAX_ALBUM_TRACKS)
+        items = [
+            AlbumItem(label=t.title or t.id, position=i, key=t.key, cache_key=t.key)
+            for i, t in enumerate(tracks)
+            if not (t.duration and t.duration > MAX_DURATION)
+        ]
+        return f"📃 <b>{html.escape(title)}</b>", items
+
+    return load
+
+
+# --------------------------------------------------------------------------- #
+# Private-chat mode: search results (tracks or albums), paging, picks
 # --------------------------------------------------------------------------- #
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     username = context.bot.username
-    platforms = ", ".join(s.name for s in SOURCES.values())
     text = (
-        f"🎵 <b>Send me a song name</b> and I'll find it on {platforms} and send you the MP3.\n"
+        "🎵 <b>Send me a song name</b> and I'll find it on YouTube (or SoundCloud) and send you the MP3.\n"
         "You can also paste a link to a track.\n\n"
+        "💿 <b>Whole albums:</b> tap <i>Albums</i> under the results, use <code>/album name</code>, "
+        "or paste a YouTube playlist / SoundCloud set link.\n\n"
         f"💬 <b>Works in any chat</b> — just type <code>@{username} song name</code> "
         "in the message field and pick a track."
     )
@@ -268,64 +556,93 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_html(text, reply_markup=keyboard)
 
 
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    message = update.effective_message
-    query = message.text.strip()
-
-    if link := find_link(query):
-        await deliver_to_chat(context, message.chat_id, link.key, link.title, message.message_id)
-        return
-
-    status = await message.reply_text("🔎 Searching…")
-    search = {"query": query, "tracks": [], "done": False}
-    try:
-        tracks, has_next = await load_page(search, 0)
-    except Exception:
-        log.exception("Search failed for %r", query)
-        await status.edit_text("⚠️ Search failed, please try again.")
-        return
-
-    if not tracks:
-        await status.edit_text("😕 Nothing found. Try a different name.")
-        return
-
-    # Remember the search so the page buttons can load more results later.
+def new_search(context: ContextTypes.DEFAULT_TYPE, query: str, mode: str) -> tuple[str, dict]:
+    search = {
+        "query": query,
+        "mode": mode,
+        "lists": {"tracks": {"items": [], "done": False}, "albums": {"items": [], "done": False}},
+    }
+    # Remember the search so the page and mode buttons can load more results later.
     searches = context.user_data.setdefault("searches", {})
     search_id = secrets.token_hex(4)
     searches[search_id] = search
     while len(searches) > 20:
         searches.pop(next(iter(searches)))
+    return search_id, search
 
-    await show_page(status, search_id, search, tracks, 0, has_next)
+
+async def open_search(update: Update, context: ContextTypes.DEFAULT_TYPE, query: str, mode: str) -> None:
+    status = await update.effective_message.reply_text("🔎 Searching…")
+    search_id, search = new_search(context, query, mode)
+    try:
+        items, has_next = await load_page(search, 0)
+    except Exception:
+        log.exception("Search failed for %r", query)
+        await status.edit_text("⚠️ Search failed, please try again.")
+        return
+    await show_page(status, search_id, search, items, 0, has_next)
 
 
-async def load_page(search: dict, page: int) -> tuple[list[Track], bool]:
-    """Return the tracks on ``page`` and whether there is a page after it."""
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    query = message.text.strip()
+
+    if url := find_collection(query):
+        await run_album_job(update, context, playlist_loader(url))
+        return
+    if link := find_link(query):
+        await deliver_to_chat(context, message.chat_id, link.key, link.title, message.message_id)
+        return
+    await open_search(update, context, query, "tracks")
+
+
+async def handle_album_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = " ".join(context.args).strip()
+    if not query:
+        await update.effective_message.reply_html("Usage: <code>/album artist album name</code>")
+        return
+    await open_search(update, context, query, "albums")
+
+
+async def load_page(search: dict, page: int) -> tuple[list, bool]:
+    """Return the items (tracks or albums, by the search's mode) on ``page`` and whether a next page exists."""
+    mode = search["mode"]
+    state = search["lists"][mode]
+    fetcher, item_key = (search_tracks, lambda t: t.key) if mode == "tracks" else (search_albums, lambda a: a.id)
+
     # Fetch one page ahead so we know whether to show a "Next" button.
     wanted = min(page + 2, MAX_PAGES) * PAGE_SIZE
-    if len(search["tracks"]) < wanted and not search["done"]:
-        found = await asyncio.to_thread(search_tracks, search["query"], wanted + 3)
+    if len(state["items"]) < wanted and not state["done"]:
+        found = await asyncio.to_thread(fetcher, search["query"], wanted + 3)
         # Append instead of replacing so pages the user already saw don't shift.
-        known = {t.key for t in search["tracks"]}
-        new = [t for t in found if t.key not in known]
-        search["tracks"].extend(new)
-        search["done"] = not new
+        known = {item_key(i) for i in state["items"]}
+        new = [i for i in found if item_key(i) not in known]
+        state["items"].extend(new)
+        state["done"] = not new
 
-    tracks = search["tracks"]
+    items = state["items"]
     start = page * PAGE_SIZE
-    has_next = len(tracks) > start + PAGE_SIZE and page + 1 < MAX_PAGES
-    return tracks[start : start + PAGE_SIZE], has_next
+    has_next = len(items) > start + PAGE_SIZE and page + 1 < MAX_PAGES
+    return items[start : start + PAGE_SIZE], has_next
 
 
 def track_label(track: Track) -> str:
     suffix = f" · {track.source_name} · {fmt_duration(track.duration)}"
-    room = max(22, 52 - len(suffix))
-    title = track.title if len(track.title) <= room else track.title[: room - 1] + "…"
-    return title + suffix
+    return shorten(track.title, max(22, 52 - len(suffix))) + suffix
 
 
-async def show_page(message, search_id: str, search: dict, tracks: list[Track], page: int, has_next: bool) -> None:
-    rows = [[InlineKeyboardButton(track_label(t), callback_data=f"dl:{t.key}")] for t in tracks]
+def album_label(album: Album) -> str:
+    suffix = " · ".join(filter(None, [shorten(album.artist, 18), album.year, f"{album.track_count} tracks"]))
+    return shorten(album.title, max(18, 52 - len(suffix) - 3)) + " · " + suffix
+
+
+async def show_page(message, search_id: str, search: dict, items: list, page: int, has_next: bool) -> None:
+    mode = search["mode"]
+    if mode == "tracks":
+        rows = [[InlineKeyboardButton(track_label(t), callback_data=f"dl:{t.key}")] for t in items]
+    else:
+        rows = [[InlineKeyboardButton(album_label(a), callback_data=f"al:{a.id}")] for a in items]
+
     nav = []
     if page > 0:
         nav.append(InlineKeyboardButton("◀️ Prev", callback_data=f"pg:{search_id}:{page - 1}"))
@@ -335,40 +652,57 @@ async def show_page(message, search_id: str, search: dict, tracks: list[Track], 
         nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"pg:{search_id}:{page + 1}"))
     if nav:
         rows.append(nav)
-
-    await message.edit_text(
-        f"🎧 Results for <b>{html.escape(search['query'])}</b> (page {page + 1})\n"
-        "Tap a track to download it:",
-        parse_mode=ParseMode.HTML,
-        reply_markup=InlineKeyboardMarkup(rows),
+    other = "albums" if mode == "tracks" else "tracks"
+    rows.append(
+        [InlineKeyboardButton("💿 Albums" if other == "albums" else "🎵 Tracks", callback_data=f"md:{search_id}:{other}")]
     )
+
+    query = html.escape(search["query"])
+    if not items:
+        text = f"😕 No {mode} found for <b>{query}</b>."
+    elif mode == "tracks":
+        text = f"🎧 Tracks for <b>{query}</b> (page {page + 1})\nTap a track to download it:"
+    else:
+        text = f"💿 Albums for <b>{query}</b> (page {page + 1})\nTap an album to download all of it:"
+    await message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def handle_page(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    _, search_id, page = query.data.split(":")
-    page = int(page)
+    action, search_id, value = query.data.split(":")
 
     search = context.user_data.get("searches", {}).get(search_id)
     if search is None:
-        await query.answer("This search has expired — send the song name again.", show_alert=True)
+        await query.answer("This search has expired — send the name again.", show_alert=True)
         return
+
+    page = 0
+    if action == "md":
+        search["mode"] = value
+    else:
+        page = int(value)
 
     # The button shows a spinner until answered, which covers the search time.
     try:
-        tracks, has_next = await load_page(search, page)
+        items, has_next = await load_page(search, page)
     except Exception:
         log.exception("Loading page %s failed for %r", page, search["query"])
-        await query.answer("⚠️ Couldn't load more results, try again.")
+        await query.answer("⚠️ Couldn't load results, try again.")
         return
     await query.answer()
-    if not tracks:
+    if not items and action == "pg":
         return
-    await show_page(query.message, search_id, search, tracks, page, has_next)
+    await show_page(query.message, search_id, search, items, page, has_next)
 
 
 async def handle_noop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.callback_query.answer()
+
+
+async def handle_album_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer("💿 Downloading the album…")
+    await run_album_job(update, context, catalog_album_loader(query.data.removeprefix("al:")))
 
 
 async def handle_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -426,7 +760,10 @@ async def handle_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE
     text = inline_query.query.strip()
     log.info("Inline query %r (offset %r) from %s", text, inline_query.offset, inline_query.from_user.id)
     if len(text) < 2:
-        await inline_query.answer([], cache_time=5)
+        try:
+            await inline_query.answer([], cache_time=5)
+        except BadRequest:
+            pass  # a stale query from before the bot started
         return
 
     # Telegram asks for the next page (with an offset) as the user scrolls down.
@@ -530,7 +867,9 @@ async def handle_chosen_inline(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 async def post_init(app: Application) -> None:
-    await app.bot.set_my_commands([BotCommand("start", "How to use the bot")])
+    await app.bot.set_my_commands(
+        [BotCommand("start", "How to use the bot"), BotCommand("album", "Search for an album to download")]
+    )
     me = await app.bot.get_me()
     log.info("Running as @%s (inline mode %s)", me.username, "on" if me.supports_inline_queries else "OFF")
     if not me.supports_inline_queries:
@@ -546,9 +885,11 @@ def main() -> None:
         .build()
     )
     app.add_handler(CommandHandler(["start", "help"], start))
+    app.add_handler(CommandHandler("album", handle_album_command, filters=filters.ChatType.PRIVATE))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, handle_text))
     app.add_handler(CallbackQueryHandler(handle_pick, pattern=r"^dl:"))
-    app.add_handler(CallbackQueryHandler(handle_page, pattern=r"^pg:"))
+    app.add_handler(CallbackQueryHandler(handle_album_pick, pattern=r"^al:"))
+    app.add_handler(CallbackQueryHandler(handle_page, pattern=r"^(pg|md):"))
     app.add_handler(CallbackQueryHandler(handle_noop, pattern=r"^noop$"))
     app.add_handler(InlineQueryHandler(handle_inline_query))
     app.add_handler(ChosenInlineResultHandler(handle_chosen_inline))

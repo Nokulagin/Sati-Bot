@@ -19,7 +19,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 
 import httpx
-from mutagen.id3 import APIC, ID3, TALB, TCON, TDRC, TIT2, TPE1, TPE2, TRCK
+from mutagen.id3 import APIC, ID3, TALB, TCON, TDRC, TIT2, TPE1, TPE2, TPOS, TRCK
 
 from sources import clean_artist
 
@@ -39,6 +39,8 @@ class TrackMeta:
     track_number: int | None = None
     cover_url: str | None = None
     provider: str = "YouTube"
+    disc_number: int | None = None
+    duration: int | None = None  # seconds; set for album tracks from the catalog
 
 
 @dataclass
@@ -47,6 +49,9 @@ class Tagged:
     performer: str
     thumbnail: Path | None  # small JPEG for Telegram's audio preview
     provider: str
+    album: str | None
+    track_number: int | None
+    disc_number: int | None
 
 
 # --------------------------------------------------------------------------- #
@@ -69,8 +74,8 @@ def clean_title(title: str) -> str:
     return title.strip(" \"'«»“”")
 
 
-def guess_from_youtube(info: dict) -> tuple[str, str]:
-    """Best guess of (artist, title) from yt-dlp's info for the video."""
+def guess_artist_title(info: dict) -> tuple[str, str]:
+    """Best guess of (artist, title) from yt-dlp's info (or a search result shaped like it)."""
     if info.get("track") and info.get("artist"):
         # YouTube Music / "Artist - Topic" uploads come with proper fields.
         return info["artist"], info["track"]
@@ -116,6 +121,10 @@ def match_score(meta: TrackMeta, duration: int | None, artist: str, title: str, 
     want_title = _normalize(title, drop_brackets=True)
     got_title = _normalize(meta.title, drop_brackets=True)
     title_score = _similar(want_title, got_title)
+    # Uploads often append extras after the title ("… - Album Name - Lyrics HQ").
+    shorter, longer = sorted((want_title, got_title), key=len)
+    if len(shorter.split()) >= 2 and longer.startswith(shorter + " "):
+        title_score = max(title_score, 0.9)
     if title_score < 0.8:
         return 0
 
@@ -132,7 +141,8 @@ def match_score(meta: TrackMeta, duration: int | None, artist: str, title: str, 
         if artist_score < 0.7:
             return 0
 
-    if duration and cand_duration and abs(duration - cand_duration) > 10:
+    # Music videos often add an intro/outro, so allow 10 s or 8 %, whichever is larger.
+    if duration and cand_duration and abs(duration - cand_duration) > max(10, 0.08 * duration):
         return 0
     return title_score + artist_score
 
@@ -368,20 +378,30 @@ def _write_tags(mp3: Path, meta: TrackMeta, cover: Path | None) -> None:
         tags.add(TCON(encoding=3, text=meta.genre))
     if meta.track_number:
         tags.add(TRCK(encoding=3, text=str(meta.track_number)))
+    if meta.disc_number:
+        tags.add(TPOS(encoding=3, text=str(meta.disc_number)))
     if cover:
         tags.add(APIC(encoding=3, mime="image/jpeg", type=3, desc="Cover", data=cover.read_bytes()))
     # ID3v2.3 is what most players (Windows, car stereos) read reliably.
     tags.save(mp3, v2_version=3)
 
 
-def enrich(mp3: Path, info: dict, youtube_thumbnail: Path | None, workdir: Path) -> Tagged:
-    """Tag ``mp3`` with the best metadata we can find and return what Telegram should show."""
-    artist, title = guess_from_youtube(info)
-    duration = int(info["duration"]) if info.get("duration") else None
+def enrich(
+    mp3: Path, info: dict, youtube_thumbnail: Path | None, workdir: Path, meta: TrackMeta | None = None
+) -> Tagged:
+    """Tag ``mp3`` and return what Telegram should show.
 
-    meta = find_metadata(artist, title, duration) if artist and title else None
+    With ``meta`` (album downloads) those tags are used as-is; otherwise they're looked up.
+    """
     if meta is None:
-        meta = TrackMeta(title=title or info.get("title") or "Unknown title", artist=artist)
+        artist, title = guess_artist_title(info)
+        duration = int(info["duration"]) if info.get("duration") else None
+        meta = find_metadata(artist, title, duration) if artist and title else None
+        if meta is None and artist and DASH.search(title):
+            # "Song - Album Name - Lyrics HQ": retry with just the part before the next dash.
+            meta = find_metadata(artist, DASH.split(title, maxsplit=1)[0], duration)
+        if meta is None:
+            meta = TrackMeta(title=title or info.get("title") or "Unknown title", artist=artist)
     log.info("Tags for %s from %s: %s - %s (%s)", info.get("id"), meta.provider, meta.artist, meta.title, meta.album)
 
     source_image = None
@@ -399,4 +419,12 @@ def enrich(mp3: Path, info: dict, youtube_thumbnail: Path | None, workdir: Path)
             thumb = workdir / "thumb.jpg"
 
     _write_tags(mp3, meta, cover)
-    return Tagged(title=meta.title, performer=meta.artist, thumbnail=thumb, provider=meta.provider)
+    return Tagged(
+        title=meta.title,
+        performer=meta.artist,
+        thumbnail=thumb,
+        provider=meta.provider,
+        album=meta.album,
+        track_number=meta.track_number,
+        disc_number=meta.disc_number,
+    )

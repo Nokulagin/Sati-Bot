@@ -1,10 +1,13 @@
-# YouTube music bot for Telegram
+# Music bot for Telegram
 
-Send the bot a song name and it finds the song on YouTube, downloads it with
-[yt-dlp](https://github.com/yt-dlp/yt-dlp) and sends it back as an MP3 with a
-title, artist and cover art.
+Send the bot a song name and it finds the song on YouTube (or SoundCloud),
+downloads it with [yt-dlp](https://github.com/yt-dlp/yt-dlp) and sends it back
+as an MP3 with a title, artist, album and cover art.
 
-- **Private chat:** send a song name or a YouTube link, then tap a result.
+- **Private chat:** send a song name or a YouTube/SoundCloud link, then tap a result.
+- **Albums:** tap **💿 Albums** under the results, use `/album artist album`, or
+  paste a YouTube playlist, YouTube Music album or SoundCloud set link. The
+  tracks arrive in groups of 10, sorted by track number.
 - **Inline mode:** in any chat, type `@YourBot song name` and pick a result.
   A "⏳ Downloading…" placeholder is posted and then replaced with the audio.
   Tracks that were downloaded before are sent right away.
@@ -50,14 +53,46 @@ pattern as `sources.py`.
 Tracks uploaded before this feature keep their old tags. Delete
 `file_ids.json` to re-download them with the new tags.
 
+## Sources and fallback
+
+**YouTube is the main source, and SoundCloud is the fallback:**
+- Search shows YouTube results. SoundCloud results (labelled "SoundCloud")
+  appear only when YouTube finds nothing or its search fails.
+- If a track can't be downloaded (YouTube refuses it, or a SoundCloud upload is
+  DRM-protected or only a 30-second preview), the bot looks for another upload
+  of the same song, first on the other source and then on the same one, and
+  sends that instead. A candidate must have the same title, share an artist
+  name, and be within 10 s or 8 % of the length. Re-uploads are fine; the tags
+  come from the music databases either way.
+- Protected tracks are never decrypted; the bot only picks a different,
+  unprotected upload.
+
+Deezer is used only for tag lookup. Its full tracks are encrypted, so it isn't
+a download source.
+
+## Albums
+
+Album search and track lists come from the iTunes catalog (clean titles,
+disc/track numbers, cover). The audio for each track is matched on YouTube,
+then SoundCloud. Every track is tagged with the album's data, so the files sort
+correctly in any player. Tracks that can't be found are listed at the end.
+
+For pasted playlists/sets, each track is tagged by the normal lookup. The
+tracks are sorted by track number only when all of them came out tagged with
+the same album; otherwise they keep the playlist order.
+
+Albums are limited to `MAX_ALBUM_TRACKS` (40 by default), and each user can run
+one album at a time. Albums downloaded before are re-sent from the cache.
+Inline mode is tracks-only, since an inline result can post just one message.
+
 ## Adding a platform
 
 Platforms live in `sources.py`. To add one, subclass `Source`, give it a short
-`key` (such as `"sc"`) and a display `name`, implement `search`, `track_url` and
-(optionally) `parse_link`, then add it to `SOURCES`. Downloads go through yt-dlp
-using the track URL, so any site yt-dlp supports works without touching
-`bot.py`. With more than one source, search results alternate between the
-platforms.
+`key` (such as `"sc"`), a display `name` and yt-dlp's `ie_key`, implement
+`search` and `track_url`, and optionally `parse_link`/`parse_collection`.
+Then add it to `SOURCES`. The order of `SOURCES` is the fallback priority.
+Downloads go through yt-dlp using the track URL, so any site yt-dlp supports
+works without touching `bot.py`.
 
 ## Notes
 
