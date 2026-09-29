@@ -83,7 +83,13 @@ the same album; otherwise they keep the playlist order.
 
 Albums are limited to `MAX_ALBUM_TRACKS` (40 by default), and each user can run
 one album at a time. Albums downloaded before are re-sent from the cache.
-Inline mode is tracks-only, since an inline result can post just one message.
+
+**Albums in inline mode:** every inline search shows up to 3 matching albums
+above the tracks (first page only; both searches run in parallel). An inline
+result can post only one message, so picking an album posts an album card in
+the chat (cover, year, track list) and sends the tracks to your private chat
+with the bot. The card then shows how many were sent. Anyone who has never
+pressed Start in the bot gets a note on the card asking them to.
 
 ## Adding a platform
 

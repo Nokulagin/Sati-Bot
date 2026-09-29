@@ -36,8 +36,9 @@ def search_albums(query: str, count: int) -> list[Album]:
     resp.raise_for_status()
     albums = []
     for r in resp.json().get("results", []):
-        # Singles are listed as one-track "albums"; they aren't useful here.
-        if not r.get("collectionId") or (r.get("trackCount") or 0) < 2:
+        # iTunes lists singles as tiny "albums" ("Song - Single"); they aren't useful here.
+        name = r.get("collectionName", "")
+        if not r.get("collectionId") or (r.get("trackCount") or 0) < 2 or name.endswith(" - Single"):
             continue
         albums.append(
             Album(

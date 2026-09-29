@@ -33,6 +33,7 @@ from telegram import (
     InlineQueryResultCachedAudio,
     InputMediaAudio,
     InputTextMessageContent,
+    LinkPreviewOptions,
     Update,
 )
 from telegram.constants import ChatAction, ParseMode
@@ -67,6 +68,7 @@ PAGE_SIZE = 5
 MAX_PAGES = 10
 MEDIA_GROUP_SIZE = 10  # Telegram's limit per album message
 MAX_ALTERNATIVES = 3  # other uploads tried when a track can't be downloaded
+INLINE_ALBUMS = 3  # albums shown above the tracks in inline results
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -413,7 +415,8 @@ def album_order(results: list[AlbumResult], use_catalog: bool) -> list[AlbumResu
 
 async def deliver_album(
     context: ContextTypes.DEFAULT_TYPE, chat_id: int, heading: str, items: list[AlbumItem], status
-) -> None:
+) -> tuple[int, int]:
+    """Download and send the album; returns (tracks sent, tracks requested)."""
     total = len(items)
     done = 0
     last_edit = 0.0
@@ -474,47 +477,58 @@ async def deliver_album(
     if failed:
         summary += "\nNot found: " + ", ".join(html.escape(shorten(r.item.label, 40)) for r in failed)
     await status.edit_text(summary, parse_mode=ParseMode.HTML)
+    return len(ordered), total
 
 
-async def run_album_job(update: Update, context: ContextTypes.DEFAULT_TYPE, loader) -> None:
-    """Run one album/playlist download for this user; ``loader`` returns (heading, items)."""
-    chat_id = update.effective_chat.id
+async def run_album_job(context: ContextTypes.DEFAULT_TYPE, chat_id: int, loader) -> tuple[int, int] | None:
+    """Run one album/playlist download into ``chat_id``; ``loader`` returns (heading, items).
+
+    Returns (tracks sent, tracks requested), or None if nothing was sent.
+    Raises Forbidden if the user never started the bot (possible from inline mode).
+    """
     if context.user_data.get("album_busy"):
         await context.bot.send_message(chat_id, "⏳ Wait for the current album to finish first.")
-        return
+        return None
 
     context.user_data["album_busy"] = True
-    status = await context.bot.send_message(chat_id, "💿 Loading the track list…")
     try:
-        heading, items = await loader()
-        if not items:
-            await status.edit_text("😕 I couldn't find any tracks there.")
-            return
-        await deliver_album(context, chat_id, heading, items[:MAX_ALBUM_TRACKS], status)
-    except Exception:
-        log.exception("Album job failed")
-        await status.edit_text("❌ Something went wrong while downloading this album.")
+        status = await context.bot.send_message(chat_id, "💿 Loading the track list…")
+        try:
+            heading, items = await loader()
+            if not items:
+                await status.edit_text("😕 I couldn't find any tracks there.")
+                return None
+            return await deliver_album(context, chat_id, heading, items[:MAX_ALBUM_TRACKS], status)
+        except Exception:
+            log.exception("Album job failed")
+            await status.edit_text("❌ Something went wrong while downloading this album.")
+            return None
     finally:
         context.user_data["album_busy"] = False
+
+
+def album_heading(album: Album) -> str:
+    heading = f"💿 <b>{html.escape(album.title)}</b> — {html.escape(album.artist)}"
+    return heading + (f" ({album.year})" if album.year else "")
+
+
+def catalog_album_items(album: Album, metas: list[TrackMeta]) -> list[AlbumItem]:
+    return [
+        AlbumItem(
+            label=m.title,
+            position=i,
+            meta=m,
+            # Keyed by album position, so the whole album re-sends from cache next time.
+            cache_key=f"itunes:{album.id}:{m.disc_number or 1}-{m.track_number or i}",
+        )
+        for i, m in enumerate(metas)
+    ]
 
 
 def catalog_album_loader(album_id: str):
     async def load():
         album, metas = await asyncio.to_thread(album_tracks, album_id)
-        heading = f"💿 <b>{html.escape(album.title)}</b> — {html.escape(album.artist)}"
-        if album.year:
-            heading += f" ({album.year})"
-        items = [
-            AlbumItem(
-                label=m.title,
-                position=i,
-                meta=m,
-                # Keyed by album position, so the whole album re-sends from cache next time.
-                cache_key=f"itunes:{album_id}:{m.disc_number or 1}-{m.track_number or i}",
-            )
-            for i, m in enumerate(metas)
-        ]
-        return heading, items
+        return album_heading(album), catalog_album_items(album, metas)
 
     return load
 
@@ -588,7 +602,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     query = message.text.strip()
 
     if url := find_collection(query):
-        await run_album_job(update, context, playlist_loader(url))
+        await run_album_job(context, message.chat_id, playlist_loader(url))
         return
     if link := find_link(query):
         await deliver_to_chat(context, message.chat_id, link.key, link.title, message.message_id)
@@ -702,7 +716,7 @@ async def handle_noop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def handle_album_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer("💿 Downloading the album…")
-    await run_album_job(update, context, catalog_album_loader(query.data.removeprefix("al:")))
+    await run_album_job(context, query.message.chat_id, catalog_album_loader(query.data.removeprefix("al:")))
 
 
 async def handle_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -755,6 +769,88 @@ async def deliver_to_chat(
 # --------------------------------------------------------------------------- #
 
 
+def album_card(album: Album, metas: list[TrackMeta] | None, status: str) -> str:
+    """Text of the message an inline album pick posts in the chat."""
+    details = " · ".join(filter(None, [html.escape(album.artist), album.year, f"{album.track_count} tracks"]))
+    text = f"💿 <b>{html.escape(album.title)}</b>\n{details}\n"
+    if metas:
+        lines = [f"{m.track_number or i + 1}. {html.escape(shorten(m.title, 45))}" for i, m in enumerate(metas)]
+        text += "\n" + "\n".join(lines[:MAX_ALBUM_TRACKS]) + "\n"
+    return f"{text}\n{status}"[:4000]
+
+
+def album_card_extras(album: Album, bot_username: str) -> dict:
+    return {
+        "parse_mode": ParseMode.HTML,
+        # Shows the cover as a big preview above the text.
+        "link_preview_options": LinkPreviewOptions(
+            url=album.cover_url, prefer_large_media=True, show_above_text=True, is_disabled=not album.cover_url
+        ),
+        # A keyboard is also what makes Telegram report inline_message_id for later edits.
+        "reply_markup": InlineKeyboardMarkup(
+            [[InlineKeyboardButton(f"Open @{bot_username}", url=f"https://t.me/{bot_username}")]]
+        ),
+    }
+
+
+def album_result(album: Album, bot_username: str) -> InlineQueryResultArticle:
+    extras = album_card_extras(album, bot_username)
+    return InlineQueryResultArticle(
+        id=f"al:{album.id}",
+        title=f"💿 {album.title}",
+        description=" · ".join(filter(None, [album.artist, album.year, f"{album.track_count} tracks"])),
+        thumbnail_url=album.cover_url.replace("1000x1000bb", "300x300bb") if album.cover_url else None,
+        input_message_content=InputTextMessageContent(
+            album_card(album, None, f"⏳ Sending the album to your chat with @{bot_username}…"),
+            parse_mode=extras["parse_mode"],
+            link_preview_options=extras["link_preview_options"],
+        ),
+        reply_markup=extras["reply_markup"],
+    )
+
+
+async def handle_chosen_album(context: ContextTypes.DEFAULT_TYPE, chosen) -> None:
+    """An album was picked inline: fill in the card and send the tracks to the user's private chat."""
+    inline_id = chosen.inline_message_id
+    username = context.bot.username
+    album_id = chosen.result_id.removeprefix("al:")
+
+    try:
+        album, metas = await asyncio.to_thread(album_tracks, album_id)
+    except Exception:
+        log.exception("Loading inline album %s failed", album_id)
+        await context.bot.edit_message_text("❌ Couldn't load this album.", inline_message_id=inline_id)
+        return
+
+    async def update_card(status: str) -> None:
+        try:
+            await context.bot.edit_message_text(
+                album_card(album, metas, status), inline_message_id=inline_id, **album_card_extras(album, username)
+            )
+        except BadRequest as exc:
+            log.info("Album card not updated: %s", exc)
+
+    if context.user_data.get("album_busy"):
+        await update_card("⏳ Another album is still downloading — pick this one again when it's done.")
+        return
+
+    await update_card(f"⏳ Downloading… the tracks will arrive in your chat with @{username}.")
+
+    async def load():
+        return album_heading(album), catalog_album_items(album, metas)
+
+    try:
+        result = await run_album_job(context, chosen.from_user.id, load)
+    except Forbidden:
+        await update_card(f"⚠️ Open @{username}, press Start once, then pick the album again.")
+        return
+    if result is None:
+        await update_card("❌ Couldn't download this album.")
+        return
+    sent, total = result
+    await update_card(f"✅ Sent {sent}/{total} tracks to your chat with @{username}.")
+
+
 async def handle_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     inline_query = update.inline_query
     text = inline_query.query.strip()
@@ -778,18 +874,24 @@ async def handle_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE
             return
 
     started = time.monotonic()
-    try:
-        found = await asyncio.to_thread(search_tracks, text, offset + PAGE_SIZE + 3)
-    except Exception:
-        log.exception("Inline search failed for %r", text)
+    # Albums go above the tracks on the first page only; both searches run in parallel.
+    album_search = asyncio.to_thread(search_albums, text, INLINE_ALBUMS + 2) if offset == 0 else asyncio.sleep(0, [])
+    found, albums_found = await asyncio.gather(
+        asyncio.to_thread(search_tracks, text, offset + PAGE_SIZE + 3), album_search, return_exceptions=True
+    )
+    if isinstance(found, Exception):
+        log.error("Inline track search failed for %r: %r", text, found)
         found = []
+    if isinstance(albums_found, Exception):
+        log.error("Inline album search failed for %r: %r", text, albums_found)
+        albums_found = []
     search_seconds = time.monotonic() - started
 
     tracks = found[offset : offset + PAGE_SIZE]
     more = len(found) > offset + PAGE_SIZE and offset + PAGE_SIZE < MAX_PAGES * PAGE_SIZE
     next_offset = str(offset + PAGE_SIZE) if more else ""
 
-    results = []
+    results = [album_result(a, context.bot.username) for a in albums_found[:INLINE_ALBUMS]]
     for t in tracks:
         if file_id := cache.get(t.key):
             # Already on Telegram's servers — send the audio right away.
@@ -830,6 +932,9 @@ async def handle_chosen_inline(update: Update, context: ContextTypes.DEFAULT_TYP
     log.info("Inline result %s chosen (inline_message_id=%s)", chosen.result_id, inline_message_id)
     if not inline_message_id:
         return  # A cached audio was sent — nothing left to do.
+    if chosen.result_id.startswith("al:"):
+        await handle_chosen_album(context, chosen)
+        return
 
     key = chosen.result_id
     upload_chat = CACHE_CHAT_ID or chosen.from_user.id
