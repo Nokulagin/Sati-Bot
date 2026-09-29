@@ -234,7 +234,7 @@ async def try_download(key: str, workdir: Path, meta: TrackMeta | None = None) -
 
 
 async def candidate_uploads(
-    artist: str, title: str, duration: int | None, exclude: set[str], first_avoid: str | None = None
+    artist: str, title: str, duration: int | None, exclude: set[str], first_avoid: str | None = None, loose: bool = False
 ):
     """Yield matching uploads of a song, source by source (searching lazily).
 
@@ -242,7 +242,7 @@ async def candidate_uploads(
     """
     order = [s for s in SOURCES.values() if s.key != first_avoid] + [s for s in SOURCES.values() if s.key == first_avoid]
     for source in order:
-        for track in await asyncio.to_thread(find_uploads, artist, title, duration, exclude, [source]):
+        for track in await asyncio.to_thread(find_uploads, artist, title, duration, exclude, [source], 6, loose):
             yield track
 
 
@@ -370,7 +370,7 @@ class AlbumResult:
     error: str | None = None
 
 
-async def fetch_album_item(item: AlbumItem, root: Path) -> AlbumResult:
+async def fetch_album_item(item: AlbumItem, root: Path, taken: set[str]) -> AlbumResult:
     if item.cache_key and (file_id := cache.get(item.cache_key)):
         return AlbumResult(item, file_id=file_id)
 
@@ -382,10 +382,14 @@ async def fetch_album_item(item: AlbumItem, root: Path) -> AlbumResult:
             # Catalog track: try matching uploads (YouTube first, then SoundCloud) until one works.
             meta = item.meta
             tried = 0
-            async for upload in candidate_uploads(meta.artist, meta.title, meta.duration, exclude=set()):
+            # Loose: same artist + same length also counts, for tracks listed under a translated title.
+            async for upload in candidate_uploads(meta.artist, meta.title, meta.duration, exclude=set(), loose=True):
+                if upload.key in taken:
+                    continue  # already used for another track of this album
                 if tried == MAX_ALTERNATIVES * 2:
                     break
                 tried += 1
+                taken.add(upload.key)
                 try:
                     return AlbumResult(item, download=await try_download(upload.key, workdir, meta))
                 except Unavailable:
@@ -433,11 +437,12 @@ async def deliver_album(
 
     async def run(item: AlbumItem) -> AlbumResult:
         nonlocal done
-        result = await fetch_album_item(item, root)
+        result = await fetch_album_item(item, root, taken)
         done += 1
         await progress()
         return result
 
+    taken: set[str] = set()  # uploads already used for a track of this album
     await progress(force=True)
     with tempfile.TemporaryDirectory(prefix="music-bot-album-") as root_dir:
         root = Path(root_dir)

@@ -53,6 +53,20 @@ vowels folded so it also matches "Gunjo"). A Japanese upload therefore matches
 the romanized/English iTunes title, and gets tagged with it. "English Ver.",
 "TV size" and "off vocal" count as separate recordings.
 
+**Track name language rule:** a title written entirely in one language is kept
+as it is (`夜に駆ける`, `Racing Into The Night`). A title mixing Japanese and
+Latin text becomes English: its English alternative is used when it has one
+(`ハルジオン・Halzion` → `Halzion`), and otherwise the Japanese part is romanized
+(`恋はDOMINO!` → `Koi wa DOMINO!`). Version labels like "(TV size)" are kept,
+and don't count when deciding.
+
+**Album tracks under a translated name:** if an album lists a track by its
+English name but the upload only uses the Japanese one, no title will match. As
+a last resort, the bot accepts an upload by the same artist that is within 3 s
+of the album track's length and isn't a live/remix/cover version. This only
+applies to tracks from YouTube's search for that track's name, and each upload
+is used for only one track of the album.
+
 If nothing matches (live versions, covers, remixes the databases don't have),
 the MP3 gets the cleaned-up YouTube title and the video thumbnail cropped to a
 square. Lookup providers live in `metadata.py` and follow the same plug-in

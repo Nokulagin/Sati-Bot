@@ -140,6 +140,68 @@ def title_variants(title: str) -> set[str]:
     return {v for v in variants if len(v) >= 2}
 
 
+LATIN = re.compile(r"[A-Za-z]")
+NOT_A_TITLE = re.compile(rf"^\s*(?:{NOISE_WORDS}|romaji|eng(?:lish)?|jpn?|japanese|lyrics?|ver\.?|version)\b", re.I)
+
+
+HIRAGANA_ONLY = re.compile(r"^[\u3040-\u309f]+$")
+PARTICLES = {"は": "wa", "を": "wo", "へ": "e", "に": "ni", "が": "ga", "の": "no", "で": "de", "と": "to", "も": "mo"}
+
+
+def _romanize_mixed(title: str) -> str:
+    """Romanize the Japanese parts of a title, keeping Latin text and punctuation exactly as written."""
+    out = ""
+    prev_japanese = False
+    for part in _kakasi.convert(title):
+        orig = part["orig"]
+        if not JAPANESE.search(orig):
+            # Latin text, spaces and punctuation stay as they are; a word right after Japanese needs a space.
+            if prev_japanese and orig[:1].isalnum():
+                out += " "
+            out += orig
+            prev_japanese = False
+            continue
+        if orig in PARTICLES:
+            text, glue = PARTICLES[orig], False
+        else:
+            text = part["hepburn"]
+            # Okurigana (駆け|る) belongs to the previous word.
+            glue = prev_japanese and HIRAGANA_ONLY.match(orig) and len(orig) <= 2
+        if glue:
+            out += text
+        else:
+            out += ("" if not out or out.endswith((" ", "(", "[", "「")) else " ") + text
+        prev_japanese = True
+    out = re.sub(r"\s+([!?.,)\]」])", r"\1", re.sub(r"\s+", " ", out)).strip()
+    return out[:1].upper() + out[1:]
+
+
+def english_title(title: str) -> str:
+    """Rule for track names: leave a title that's all one language alone; make a mixed one English.
+
+    Version labels like "(TV size)" don't count when deciding. A mixed title uses its English/Latin
+    alternative when it has one ("ハルジオン・Halzion" → "Halzion", "夜に駆ける (Racing into the Night)"
+    → "Racing into the Night"), keeping version labels; otherwise its Japanese part is romanized
+    ("恋はDOMINO!" → "Koi wa DOMINO!").
+    """
+    versions = [f"({b})" for b in BRACKETED.findall(title) if VERSION_WORDS.search(b) or NOT_A_TITLE.match(b)]
+    core = BRACKETED.sub(lambda m: " " if VERSION_WORDS.search(m[1]) or NOT_A_TITLE.match(m[1]) else m[0], title)
+    if not (JAPANESE.search(core) and LATIN.search(core)):
+        return title  # entirely in one language
+
+    pieces = set(BRACKETED.findall(core)) | set(ALT_SPLIT.split(BRACKETED.sub(" ", core)))
+    alternatives = [
+        p.strip(" \"'«»“”")
+        for p in pieces
+        if p.strip() and LATIN.search(p) and not JAPANESE.search(p) and not NOT_A_TITLE.match(p)
+    ]
+    # An alternative must be a real name, not a fragment of a mixed title like "恋はDOMINO!".
+    alternatives = [p for p in alternatives if len(p) >= 3 and (BRACKETED.search(core) or ALT_SPLIT.search(core))]
+    if alternatives:
+        return " ".join([max(alternatives, key=len), *versions])
+    return " ".join([_romanize_mixed(core.strip()), *versions])
+
+
 def _title_score(want: str, got: str) -> float:
     best = 0.0
     for a in title_variants(want):
@@ -175,6 +237,17 @@ def _similar(a: str, b: str) -> float:
     return SequenceMatcher(None, a, b).ratio()
 
 
+def artists_overlap(a: str, b: str) -> bool:
+    """True if the two credits share an artist name (any order, any script)."""
+    names_a, names_b = _artist_names(a), _artist_names(b)
+    return bool(names_a & names_b or {_fold(n) for n in names_a} & {_fold(n) for n in names_b})
+
+
+def same_version(want_title: str, got_title: str) -> bool:
+    """Neither title is a live/remix/cover/English Ver./… version the other isn't."""
+    return set(VERSION_WORDS.findall(want_title.lower())) == set(VERSION_WORDS.findall(got_title.lower()))
+
+
 def match_score(meta: TrackMeta, duration: int | None, artist: str, title: str, cand_duration: int | None) -> float:
     """0 if ``meta`` isn't the same recording as the guess, otherwise a score (higher is better)."""
     title_score = _title_score(title, meta.title)
@@ -182,7 +255,7 @@ def match_score(meta: TrackMeta, duration: int | None, artist: str, title: str, 
         return 0
 
     # A remix/live/etc. must match the same kind of version.
-    if set(VERSION_WORDS.findall(title.lower())) != set(VERSION_WORDS.findall(meta.title.lower())):
+    if not same_version(title, meta.title):
         return 0
 
     # Collaborations are credited in any order ("A & B" vs "B, A"), so compare individual names.
@@ -460,6 +533,8 @@ def enrich(
             meta = find_metadata(artist, DASH.split(title, maxsplit=1)[0], duration)
         if meta is None:
             meta = TrackMeta(title=title or info.get("title") or "Unknown title", artist=artist)
+
+    meta.title = english_title(meta.title)
     log.info("Tags for %s from %s: %s - %s (%s)", info.get("id"), meta.provider, meta.artist, meta.title, meta.album)
 
     source_image = None

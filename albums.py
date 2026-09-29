@@ -11,7 +11,7 @@ Everything here is blocking; the bot calls it from worker threads.
 import logging
 from dataclasses import dataclass
 
-from metadata import TrackMeta, guess_artist_title, http, match_score
+from metadata import TrackMeta, artists_overlap, guess_artist_title, http, match_score, same_version
 from sources import SOURCES, Source, Track, remember
 
 log = logging.getLogger("music-bot.albums")
@@ -98,8 +98,14 @@ def find_uploads(
     exclude: set[str] = frozenset(),
     sources: list[Source] | None = None,
     per_source: int = 6,
+    loose: bool = False,
 ) -> list[Track]:
-    """Uploads of this song across sources (priority order, best match first within each)."""
+    """Uploads of this song across sources (priority order, best match first within each).
+
+    With ``loose`` (album tracks, whose exact length is known), uploads whose title doesn't match
+    are still accepted after the title matches when they're by the same artist and within 3 s of
+    the length: the album may list an English title while the upload uses the Japanese one.
+    """
     found: list[Track] = []
     for source in sources or list(SOURCES.values()):
         try:
@@ -116,5 +122,14 @@ def find_uploads(
             score = match_score(TrackMeta(title=cand_title, artist=cand_artist), duration, artist, title, track.duration)
             if score > 0:
                 scored.append((score, track))
+            elif (
+                loose
+                and duration
+                and track.duration
+                and abs(duration - track.duration) <= 3
+                and same_version(title, track.title)
+                and (artists_overlap(artist, cand_artist) or artists_overlap(artist, track.artist))
+            ):
+                scored.append((0.1, track))  # below every title match
         found.extend(track for _, track in sorted(scored, key=lambda s: -s[0]))
     return found
