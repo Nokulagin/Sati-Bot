@@ -1,0 +1,5 @@
+.venv/
+.env
+file_ids.json
+__pycache__/
+bot.log
