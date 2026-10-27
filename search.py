@@ -150,7 +150,27 @@ class Candidate:
 _links: OrderedDict[str, list[Track]] = OrderedDict()
 
 
-_lock = threading.Lock()  # guards `_links` and, from S7, `_origins`
+# The query that produced each catalog key search_tracks returned, so a later pick can fall back to it.
+# Bounded like `_links`.
+_origins: OrderedDict[str, Query] = OrderedDict()
+
+
+_lock = threading.Lock()  # guards `_links` and `_origins`
+
+
+def _remember_origins(keys: list[str], q: Query) -> None:
+    with _lock:
+        for key in keys:
+            _origins[key] = q
+            _origins.move_to_end(key)
+        while len(_origins) > 5000:
+            _origins.popitem(last=False)
+
+
+def origin_query(key: str) -> Query | None:
+    """The query whose search_tracks result contained catalog key ``key``; None if unknown."""
+    with _lock:
+        return _origins.get(key)
 
 
 def _remember_links(key: str, uploads: list[Track]) -> None:
@@ -264,7 +284,47 @@ def search_tracks(query: str, count: int) -> list[Track]:
     uploads = answers.get("yt") or answers.get("sc") or []
     sources.remember(uploads)
     ranked = rank(q, merged, uploads)
-    return [c.track for c in ranked]
+    tracks = [c.track for c in ranked]
+    _remember_origins([t.key for t in tracks if catalog.is_catalog_key(t.key)], q)
+    return tracks
+
+
+def fallback_uploads(query: Query, uploads: list[Track], exclude: set[str]) -> list[Track]:
+    """Direct uploads best first: keys in ``exclude`` dropped, duplicate keys kept once, ties in input order."""
+    seen: set[str] = set(exclude)
+    kept: list[Track] = []
+    for u in uploads:
+        if u.key in seen:
+            continue
+        seen.add(u.key)
+        kept.append(u)
+    return sorted(kept, key=lambda u: -score_candidate(query, *describe_track(u), u.title))
+
+
+def direct_uploads(query: Query, count: int, exclude: frozenset[str] | set[str] = frozenset()) -> list[Track]:
+    """Search YouTube and SoundCloud concurrently with the user's query and return the uploads best first.
+
+    Used when a picked catalog track has no matching upload (D2). A source that raises or is later than
+    SEARCH_DEADLINE is logged and skipped; the other source's results are kept. Never raises for provider
+    errors; returns [] when both fail or find nothing. Keys in ``exclude`` are left out.
+    """
+    futures = {name: _pool.submit(sources.SOURCES[name].search, query.text, count) for name in ("yt", "sc")}
+    concurrent.futures.wait(futures.values(), timeout=SEARCH_DEADLINE)
+
+    results: dict[str, list[Track]] = {"yt": [], "sc": []}
+    for name, future in futures.items():
+        if not future.done():
+            log.info("direct search for %r: late providers: %s", query.text, name)
+            future.cancel()  # best effort: a running call cannot be cancelled
+            continue
+        try:
+            results[name] = future.result()
+        except Exception as exc:
+            log.warning("%s direct search failed for %r: %r", name, query.text, exc)
+
+    found = results["yt"] + results["sc"]
+    sources.remember(found)
+    return fallback_uploads(query, found, set(exclude))
 
 
 AMBIGUITY_MARGIN = 0.1
