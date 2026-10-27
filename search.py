@@ -17,7 +17,7 @@ from dataclasses import dataclass
 
 import catalog
 import sources
-from metadata import NOISE_BRACKETS, VERSION_WORDS, TrackMeta, _fold, _normalize, guess_artist_title, match_score, romanize
+from metadata import NOISE_BRACKETS, VERSION_WORDS, TrackMeta, _fold, _normalize, artists_overlap, guess_artist_title, match_score, romanize
 from sources import Track
 
 log = logging.getLogger("music-bot.search")
@@ -249,3 +249,19 @@ def search_tracks(query: str, count: int) -> list[Track]:
     sources.remember(uploads)
     ranked = rank(q, merged, uploads)
     return [c.track for c in ranked]
+
+
+def pick_confident(query: Query, tracks: list[Track], limit: int = 5) -> Track | None:
+    """The result the user clearly meant, or None if it's worth asking.
+
+    ``query`` is a parsed Query. Sure means: every token of the query is in the result's artist + title,
+    it's the version asked for (not a live/remix/… version unless the query says so), and no result by
+    another artist fits too ("bohemian rhapsody" fits Queen and Panic! At The Disco, so that one asks).
+    """
+    fitting = [t for t in tracks[:limit] if fits(query, *describe_track(t), t.title)]
+    if not fitting:
+        return None
+    best_artist = describe_track(fitting[0])[0]
+    if any(not artists_overlap(best_artist, describe_track(t)[0]) for t in fitting[1:]):
+        return None
+    return fitting[0]
