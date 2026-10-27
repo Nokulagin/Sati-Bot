@@ -1,0 +1,131 @@
+"""bot.fetch for catalog keys: linked upload first, then catalog search, then NoAudioMatch (D2: never auto-download)."""
+
+import asyncio
+import importlib
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+import search
+from metadata import TrackMeta
+from search import parse_query
+from sources import Track
+
+KEY = "it:123"
+SENTINEL = object()
+
+
+@pytest.fixture
+def bot(monkeypatch: pytest.MonkeyPatch, tmp_path) -> ModuleType:
+    # bot.py builds its file-id cache in the working directory at import.
+    monkeypatch.chdir(tmp_path)
+    return importlib.import_module("bot")
+
+
+def _track(source: str, id: str, duration: int | None = 200) -> Track:
+    return Track(source, id, "Pekarnya", "5opka", duration, f"https://example.com/{source}/{id}")
+
+
+class Fakes:
+    def __init__(self) -> None:
+        self.try_calls: list[str] = []
+        self.matching_calls = 0
+        self.direct_calls: list[tuple] = []
+        self.unavailable: set[str] = set()
+        self.matching_result = None
+        self.direct_result: list[Track] = []
+
+
+@pytest.fixture
+def fakes(monkeypatch: pytest.MonkeyPatch, bot: ModuleType) -> Fakes:
+    f = Fakes()
+    monkeypatch.setattr(bot, "catalog_meta", lambda key: TrackMeta(title="Pekarnya", artist="5opka"))
+
+    async def fake_try_download(key, workdir, meta=None):
+        f.try_calls.append(key)
+        if key in f.unavailable:
+            raise bot.Unavailable()
+        return SENTINEL
+
+    async def fake_download_matching(meta, workdir, taken=None):
+        f.matching_calls += 1
+        return f.matching_result
+
+    def fake_direct_uploads(query, count, exclude=frozenset()):
+        f.direct_calls.append((query, count, set(exclude)))
+        return f.direct_result
+
+    monkeypatch.setattr(bot, "try_download", fake_try_download)
+    monkeypatch.setattr(bot, "download_matching", fake_download_matching)
+    monkeypatch.setattr(search, "linked_uploads", lambda key: [])
+    monkeypatch.setattr(search, "origin_query", lambda key: parse_query("pekarnya"))
+    monkeypatch.setattr(search, "direct_uploads", fake_direct_uploads)
+    return f
+
+
+def _fetch(bot: ModuleType):
+    return asyncio.run(bot.fetch(KEY, Path(".")))
+
+
+def test_linked_upload_downloaded_without_search_ac7(monkeypatch, bot, fakes) -> None:
+    u1 = _track("yt", "u1")
+    monkeypatch.setattr(search, "linked_uploads", lambda key: [u1])
+
+    assert _fetch(bot) is SENTINEL
+    assert fakes.try_calls == [u1.key]
+    assert fakes.matching_calls == 0
+    assert fakes.direct_calls == []
+
+
+def test_unavailable_linked_upload_excluded_later(monkeypatch, bot, fakes) -> None:
+    u1 = _track("yt", "u1")
+    query = parse_query("5opka pekarnya")
+    monkeypatch.setattr(search, "linked_uploads", lambda key: [u1])
+    monkeypatch.setattr(search, "origin_query", lambda key: query)
+    fakes.unavailable.add(u1.key)
+
+    with pytest.raises(bot.TrackError):
+        _fetch(bot)
+
+    assert fakes.matching_calls == 1
+    [(q, count, exclude)] = fakes.direct_calls
+    assert u1.key in exclude
+    assert q == query
+
+
+def test_no_match_lists_uploads_without_download_d2(monkeypatch, bot, fakes) -> None:
+    u2, u3 = _track("yt", "u2"), _track("sc", "u3")
+    query = parse_query("5opka pekarnya")
+    monkeypatch.setattr(search, "origin_query", lambda key: query)
+    fakes.direct_result = [u2, u3]
+
+    with pytest.raises(bot.NoAudioMatch) as exc_info:
+        _fetch(bot)
+
+    assert exc_info.value.uploads == [u2, u3]
+    assert exc_info.value.query == query.raw
+    assert u2.key not in fakes.try_calls
+    assert u3.key not in fakes.try_calls
+    assert fakes.try_calls == []
+
+
+def test_origin_unknown_uses_catalog_artist_title(monkeypatch, bot, fakes) -> None:
+    monkeypatch.setattr(search, "origin_query", lambda key: None)
+
+    with pytest.raises(bot.TrackError):
+        _fetch(bot)
+
+    [(q, _, _)] = fakes.direct_calls
+    assert q == parse_query("5opka Pekarnya")
+
+
+@pytest.mark.parametrize("result", [[], [_track("yt", "long", duration=5000)]])
+def test_nothing_found_is_plain_track_error(bot, fakes, result) -> None:
+    fakes.direct_result = result
+
+    with pytest.raises(bot.TrackError) as exc_info:
+        _fetch(bot)
+
+    assert not isinstance(exc_info.value, bot.NoAudioMatch)
+    assert "couldn't find this track" in str(exc_info.value)
