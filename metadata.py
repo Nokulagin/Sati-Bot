@@ -122,11 +122,34 @@ def romanize(text: str) -> str:
     return " ".join(part["hepburn"] or part["orig"] for part in _kakasi.convert(text))
 
 
+_CYRILLIC = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh", "з": "z",
+    "и": "i", "й": "y", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r",
+    "с": "s", "т": "t", "у": "u", "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh",
+    "щ": "shch", "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+    "і": "i", "ї": "yi", "є": "ye", "ґ": "g", "ў": "u",
+}
+
+
+def translit(text: str) -> str:
+    """Cyrillic letters to Latin (Russian/Ukrainian/Belarusian); capitals stay capitals, other text is left as it is."""
+    out = []
+    for ch in text:
+        latin = _CYRILLIC.get(ch.lower())
+        out.append(ch if latin is None else latin.capitalize() if ch.isupper() else latin)
+    return "".join(out)
+
+
 def _fold(text: str) -> str:
-    """Compact form for comparing: romanized, lowercase, no spaces/punctuation, long vowels shortened."""
-    text = re.sub(r"[^\w]", "", _normalize(romanize(text)).replace(" ", ""))
+    """Compact form for comparing: Japanese and Cyrillic transliterated to Latin, lowercase, no
+    spaces/punctuation, long vowels shortened, and spelling variants of Latin transliterations collapsed."""
+    text = re.sub(r"[^\w]", "", translit(_normalize(romanize(text))).replace(" ", ""))
     for long, short in (("ou", "o"), ("oo", "o"), ("uu", "u"), ("aa", "a"), ("ii", "i")):
         text = text.replace(long, short)
+    for variant, short in (
+        ("shch", "sh"), ("sch", "sh"), ("kh", "h"), ("ts", "c"), ("tz", "c"), ("j", "y"), ("iy", "y"), ("ia", "ya"),
+    ):
+        text = text.replace(variant, short)
     return text
 
 
