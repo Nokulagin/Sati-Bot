@@ -41,6 +41,24 @@ cp .env.example .env   # then fill in BOT_TOKEN
 Keep yt-dlp up to date (`pip install -U yt-dlp`). YouTube changes often, and
 old versions of yt-dlp stop working.
 
+### With Docker
+
+```bash
+cp .env.example .env        # fill in BOT_TOKEN (and ideally CACHE_CHAT_ID)
+docker compose up -d --build
+docker compose logs -f      # live logs
+```
+
+- The container restarts automatically, including after a server reboot.
+- **Every start updates yt-dlp**, so `docker compose restart` is also the update.
+  A weekly cron job keeps it current:
+  `0 4 * * 1 cd /path/to/sati-bot && docker compose restart`
+- `file_ids.json` lives in the `bot-data` volume and survives rebuilds. To bring
+  over an existing one: `docker compose cp file_ids.json bot:/data/`, then
+  `docker compose restart`.
+- After changing the code: `docker compose up -d --build`.
+- Only one copy of the bot may run at a time, so stop any other copy first.
+
 ## Tags & covers
 
 After downloading, the bot works out the artist and title from the video,
