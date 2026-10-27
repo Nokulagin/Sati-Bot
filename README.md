@@ -114,10 +114,12 @@ Version words such as `remix`, `live` and `cover` stay in the search, and
 asking for one counts as a request for that version. Cyrillic and Latin
 spellings match, so `Пекарня` and `Pekarnya` are treated as the same word.
 
-When you pick a catalog track, the bot finds an upload of it: YouTube first,
-then SoundCloud, using the same title/artist/length checks as albums (including
-the same-artist, same-length fallback for translated titles). The file is
-tagged with the catalog's data: album, track number, year, genre and cover.
+When you pick a catalog track, the bot first tries the uploads it already matched
+to that song during the search, then searches by the catalog's artist and title.
+If neither works, it searches YouTube and SoundCloud with your query and shows
+those uploads as a list, best first. It downloads nothing until you tap one.
+In inline mode, the bot shows an error with a "Show uploads" button instead.
+The file is tagged with the catalog's data: album, track number, year, genre and cover.
 
 If a service fails or is late, the others' results are still shown. Only when
 every service fails does the reply say "😕 Nothing found … — the music services

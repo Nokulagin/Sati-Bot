@@ -953,6 +953,15 @@ async def deliver_to_chat(
                 await context.bot.edit_message_reply_markup(chat_id, uploaded_msg, reply_markup=audio_markup)
         else:
             await context.bot.send_audio(chat_id, file_id, reply_markup=audio_markup)
+    except NoAudioMatch as exc:
+        await status.edit_text(
+            f"🤔 I couldn't match <b>{html.escape(label)}</b> to an upload for sure. Is it one of these? Tap one to download it:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton(track_label(u), callback_data=f"dl:{u.key}")] for u in exc.uploads]
+            ),
+        )
+        return False
     except TrackError as exc:
         await status.edit_text(f"❌ {exc}")
         return False
@@ -1262,6 +1271,15 @@ async def handle_chosen_inline(update: Update, context: ContextTypes.DEFAULT_TYP
         await context.bot.edit_message_text(
             f"⚠️ Open @{context.bot.username} and press Start once, then try again.",
             inline_message_id=inline_message_id,
+        )
+        return
+    except NoAudioMatch as exc:
+        await context.bot.edit_message_text(
+            "❌ I couldn't match this track to an upload for sure. Tap below to see the uploads I found.",
+            inline_message_id=inline_message_id,
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🔎 Show uploads", switch_inline_query_current_chat=exc.query)]]
+            ),
         )
         return
     except TrackError as exc:
