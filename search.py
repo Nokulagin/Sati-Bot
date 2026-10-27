@@ -11,6 +11,7 @@ is removed before the text goes to the providers.
 import concurrent.futures
 import logging
 import re
+import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ from sources import Track
 log = logging.getLogger("music-bot.search")
 
 SEARCH_DEADLINE = 8.0  # seconds to wait for the providers before returning what has answered
+FALLBACK_DEADLINE = 5.0  # seconds to wait for the SoundCloud fallback
 YT_MAX_RESULTS = 15  # YouTube and SoundCloud results asked for, at most
 
 
@@ -145,16 +147,22 @@ class Candidate:
 _links: OrderedDict[str, list[Track]] = OrderedDict()
 
 
+_lock = threading.Lock()  # guards `_links` and, from S7, `_origins`
+
+
 def _remember_links(key: str, uploads: list[Track]) -> None:
-    _links[key] = list(uploads)
-    _links.move_to_end(key)
-    while len(_links) > 5000:
-        _links.popitem(last=False)
+    copy = list(uploads)
+    with _lock:
+        _links[key] = copy
+        _links.move_to_end(key)
+        while len(_links) > 5000:
+            _links.popitem(last=False)
 
 
 def linked_uploads(key: str) -> list[Track]:
     """Uploads rank() linked to catalog key ``key``; [] if unknown."""
-    return list(_links.get(key, []))
+    with _lock:
+        return list(_links.get(key, []))
 
 
 def rank(query: Query, catalog_tracks: list[Track], uploads: list[Track]) -> list[Candidate]:
@@ -235,8 +243,13 @@ def search_tracks(query: str, count: int) -> list[Track]:
     called = len(futures)
     if not answers.get("yt"):  # raised, late or empty
         called += 1
+        sc_future = _pool.submit(sources.SOURCES["sc"].search, q.text, yt_count)
         try:
-            answers["sc"] = sources.SOURCES["sc"].search(q.text, yt_count)
+            answers["sc"] = sc_future.result(timeout=FALLBACK_DEADLINE)
+        except concurrent.futures.TimeoutError:
+            failed.add("sc")
+            sc_future.cancel()  # best effort: a running call cannot be cancelled
+            log.info("search for %r: late providers: sc", q.text)
         except Exception as exc:
             failed.add("sc")
             log.warning("%s search failed for %r: %r", "sc", q.text, exc)
