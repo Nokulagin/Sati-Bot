@@ -1,4 +1,4 @@
-"""Track-search pipeline: parsing what the user typed, and ranking the tracks found (finding them comes in a later piece).
+"""Track-search pipeline: parsing what the user typed, finding tracks at every provider concurrently, and ranking them.
 
 Everything here is blocking (network, yt-dlp, transliteration), so async code
 calls it from worker threads with ``asyncio.to_thread``.
@@ -8,13 +8,26 @@ that version, never noise. Only decoration like "official video" or "lyrics"
 is removed before the text goes to the providers.
 """
 
+import concurrent.futures
+import logging
 import re
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import catalog
+import sources
 from metadata import NOISE_BRACKETS, VERSION_WORDS, TrackMeta, _fold, _normalize, guess_artist_title, match_score, romanize
 from sources import Track
+
+log = logging.getLogger("music-bot.search")
+
+SEARCH_DEADLINE = 8.0  # seconds to wait for the providers before returning what has answered
+YT_MAX_RESULTS = 15  # YouTube and SoundCloud results asked for, at most
+
+
+class SearchFailed(RuntimeError):
+    """Every provider raised or timed out. An empty result is not a failure."""
 
 
 @dataclass(frozen=True)
@@ -181,3 +194,58 @@ def rank(query: Query, catalog_tracks: list[Track], uploads: list[Track]) -> lis
         cands.append(Candidate(upload, artist, title, score_candidate(query, artist, title, upload.title), []))
 
     return sorted(cands, key=lambda c: (-c.score, 0 if catalog.is_catalog_key(c.track.key) else 1))
+
+
+# Never used as a context manager: that would wait for late futures.
+_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="search")
+
+
+def search_tracks(query: str, count: int) -> list[Track]:
+    """Find, merge and rank tracks for ``query`` from the catalogs, YouTube and (as a fallback) SoundCloud.
+
+    Providers run concurrently under a SEARCH_DEADLINE; a provider that raises or is late is skipped.
+    Raises SearchFailed only when every provider that was called failed.
+    """
+    q = parse_query(query)
+    providers = dict(catalog.PROVIDERS)
+    yt_count = min(count, YT_MAX_RESULTS)
+
+    futures = {name: _pool.submit(fn, q.text, count) for name, fn in providers.items()}
+    yt = sources.SOURCES["yt"]
+    futures["yt"] = _pool.submit(yt.search, q.text, yt_count)
+
+    _, not_done = concurrent.futures.wait(futures.values(), timeout=SEARCH_DEADLINE)
+    late = [name for name, f in futures.items() if f in not_done]
+    if late:
+        log.info("search for %r: late providers: %s", q.text, ", ".join(late))
+    for f in not_done:
+        f.cancel()  # best effort: a running call cannot be cancelled
+
+    answers: dict[str, list[Track]] = {}
+    failed: set[str] = set(late)
+    for name, future in futures.items():
+        if future in not_done:
+            continue
+        try:
+            answers[name] = future.result()
+        except Exception as exc:
+            failed.add(name)
+            log.warning("%s search failed for %r: %r", name, q.text, exc)
+
+    called = len(futures)
+    if not answers.get("yt"):  # raised, late or empty
+        called += 1
+        try:
+            answers["sc"] = sources.SOURCES["sc"].search(q.text, yt_count)
+        except Exception as exc:
+            failed.add("sc")
+            log.warning("%s search failed for %r: %r", "sc", q.text, exc)
+
+    if len(failed) >= called:
+        raise SearchFailed(f"all providers failed for {q.text!r}")
+
+    merged = catalog.merge_catalog([answers[name] for name in providers if name in answers])
+    uploads = answers.get("yt") or answers.get("sc") or []
+    sources.remember(uploads)
+    ranked = rank(q, merged, uploads)
+    return [c.track for c in ranked]
