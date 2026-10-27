@@ -267,17 +267,45 @@ def search_tracks(query: str, count: int) -> list[Track]:
     return [c.track for c in ranked]
 
 
+AMBIGUITY_MARGIN = 0.1
+
+
+def song_score(query: Query, track: Track) -> float:
+    """The score rank() sorted ``track`` by: its own, raised to its best linked upload's."""
+    score = score_candidate(query, *describe_track(track), track.title)
+    for upload in linked_uploads(track.key):
+        score = max(score, score_candidate(query, *describe_track(upload), upload.title))
+    return score
+
+
+def same_song(a: Track, b: Track) -> bool:
+    """True if ``a`` and ``b`` are the same key or match_score links them (same song, close in length)."""
+    if a.key == b.key:
+        return True
+    a_artist, a_title = describe_track(a)
+    b_artist, b_title = describe_track(b)
+    return match_score(TrackMeta(title=b_title, artist=b_artist), a.duration, a_artist, a_title, b.duration) > 0
+
+
 def pick_confident(query: Query, tracks: list[Track], limit: int = 5) -> Track | None:
     """The result the user clearly meant, or None if it's worth asking.
 
     ``query`` is a parsed Query. Sure means: every token of the query is in the result's artist + title,
     it's the version asked for (not a live/remix/… version unless the query says so), and no result by
     another artist fits too ("bohemian rhapsody" fits Queen and Panic! At The Disco, so that one asks).
+
+    Closeness (AC4): it also asks when a different song among the first ``limit`` results scores within
+    AMBIGUITY_MARGIN of the best one ("Let It Be" vs "Let It Be Me"). Other uploads of the same song
+    don't count, and a wrong version of the same song scores about half, so it doesn't block the pick.
     """
     fitting = [t for t in tracks[:limit] if fits(query, *describe_track(t), t.title)]
     if not fitting:
         return None
-    best_artist = describe_track(fitting[0])[0]
+    best = fitting[0]
+    best_artist = describe_track(best)[0]
     if any(not artists_overlap(best_artist, describe_track(t)[0]) for t in fitting[1:]):
         return None
-    return fitting[0]
+    threshold = song_score(query, best) - AMBIGUITY_MARGIN - 1e-9
+    if any(not same_song(best, t) and song_score(query, t) >= threshold for t in tracks[:limit]):
+        return None
+    return best
