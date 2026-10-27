@@ -7,6 +7,7 @@ Everything here is blocking; the bot calls it from worker threads.
 """
 
 import logging
+from collections.abc import Callable
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -106,6 +107,9 @@ def _deezer(query: str, count: int) -> list[Track]:
     return tracks
 
 
+PROVIDERS: dict[str, Callable[[str, int], list[Track]]] = {"iTunes": _itunes, "Deezer": _deezer}
+
+
 def _same_song(a: Track, b: Track) -> bool:
     main_a = next(iter(sorted(_artist_names(a.artist))), "")
     return (
@@ -115,10 +119,20 @@ def _same_song(a: Track, b: Track) -> bool:
     )
 
 
+def merge_catalog(per_catalog: list[list[Track]]) -> list[Track]:
+    """Interleave catalog results by rank, dropping a track that repeats an earlier one."""
+    merged: list[Track] = []
+    for i in range(max((len(r) for r in per_catalog), default=0)):
+        for results in per_catalog:
+            if i < len(results) and not any(_same_song(results[i], m) for m in merged):
+                merged.append(results[i])
+    return merged
+
+
 def search_catalog(query: str, count: int) -> list[Track]:
     """iTunes and Deezer results, interleaved by rank, without the same song twice."""
     with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = {name: pool.submit(fn, query, count) for name, fn in (("iTunes", _itunes), ("Deezer", _deezer))}
+        futures = {name: pool.submit(fn, query, count) for name, fn in PROVIDERS.items()}
     per_catalog = []
     for name, future in futures.items():
         try:
@@ -126,12 +140,7 @@ def search_catalog(query: str, count: int) -> list[Track]:
         except Exception as exc:
             log.warning("%s search failed for %r: %r", name, query, exc)
 
-    merged: list[Track] = []
-    for i in range(max((len(r) for r in per_catalog), default=0)):
-        for results in per_catalog:
-            if i < len(results) and not any(_same_song(results[i], m) for m in merged):
-                merged.append(results[i])
-    return merged
+    return merge_catalog(per_catalog)
 
 
 def _deezer_details(track_id: str, meta: TrackMeta) -> TrackMeta:
