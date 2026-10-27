@@ -3,3 +3,4 @@
 file_ids.json
 __pycache__/
 bot.log
+.pytest_cache/
