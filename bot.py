@@ -96,6 +96,15 @@ class TrackError(Exception):
     """A user-facing reason why a track can't be delivered."""
 
 
+class NoAudioMatch(TrackError):
+    """A catalog track has no upload that matches it for sure; ``uploads`` (never empty) are offered instead."""
+
+    def __init__(self, uploads: list[Track], query: str):
+        super().__init__("I couldn't match this track to an upload for sure.")
+        self.uploads = uploads
+        self.query = query
+
+
 class Unavailable(Exception):
     """This particular upload can't be downloaded (blocked, DRM, preview only…); another upload might work."""
 
@@ -314,14 +323,33 @@ async def download_matching(meta: TrackMeta, workdir: Path, taken: set[str] | No
 async def fetch(key: str, workdir: Path, meta: TrackMeta | None = None) -> Download:
     """Download a track; if that upload is unavailable, download another upload of the same song.
 
-    Catalog tracks (iTunes/Deezer results) have no upload of their own: one is found on YouTube/SoundCloud.
+    Catalog tracks (iTunes/Deezer results) have no upload of their own. They are tried in this order:
+    an upload the search already linked to the track, then a strict catalog search on YouTube/SoundCloud,
+    then (D2) ``NoAudioMatch`` carrying a list of direct uploads, with nothing downloaded automatically.
     """
     if is_catalog_key(key):
-        catalog_tags = await asyncio.to_thread(catalog_meta, key)
-        if catalog_tags is None:
+        tags = await asyncio.to_thread(catalog_meta, key)
+        if tags is None:
             raise TrackError("I couldn't look this track up any more — search for it again.")
-        if download := await download_matching(catalog_tags, workdir):
+        tried: set[str] = set()
+        for up in search_pipeline.linked_uploads(key)[:MAX_ALTERNATIVES]:
+            tried.add(up.key)
+            try:
+                download = await try_download(up.key, workdir, tags)
+            except Unavailable:
+                continue
+            log.info("Downloaded linked upload %s for %s", up.key, key)
             return download
+        if download := await download_matching(tags, workdir, taken=tried):
+            return download
+        q = search_pipeline.origin_query(key) or parse_query(f"{tags.artist} {tags.title}")
+        uploads = [
+            u
+            for u in await asyncio.to_thread(search_pipeline.direct_uploads, q, PAGE_SIZE, tried)
+            if not (u.duration and u.duration > MAX_DURATION)
+        ][:PAGE_SIZE]
+        if uploads:
+            raise NoAudioMatch(uploads, q.raw)
         raise TrackError("I couldn't find this track on YouTube or SoundCloud — try another result.")
 
     try:
@@ -925,6 +953,15 @@ async def deliver_to_chat(
                 await context.bot.edit_message_reply_markup(chat_id, uploaded_msg, reply_markup=audio_markup)
         else:
             await context.bot.send_audio(chat_id, file_id, reply_markup=audio_markup)
+    except NoAudioMatch as exc:
+        await status.edit_text(
+            f"🤔 I couldn't match <b>{html.escape(label)}</b> to an upload for sure. Is it one of these? Tap one to download it:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton(track_label(u), callback_data=f"dl:{u.key}")] for u in exc.uploads]
+            ),
+        )
+        return False
     except TrackError as exc:
         await status.edit_text(f"❌ {exc}")
         return False
@@ -1234,6 +1271,15 @@ async def handle_chosen_inline(update: Update, context: ContextTypes.DEFAULT_TYP
         await context.bot.edit_message_text(
             f"⚠️ Open @{context.bot.username} and press Start once, then try again.",
             inline_message_id=inline_message_id,
+        )
+        return
+    except NoAudioMatch as exc:
+        await context.bot.edit_message_text(
+            "❌ I couldn't match this track to an upload for sure. Tap below to see the uploads I found.",
+            inline_message_id=inline_message_id,
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🔎 Show uploads", switch_inline_query_current_chat=exc.query)]]
+            ),
         )
         return
     except TrackError as exc:
