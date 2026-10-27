@@ -41,6 +41,24 @@ cp .env.example .env   # then fill in BOT_TOKEN
 Keep yt-dlp up to date (`pip install -U yt-dlp`). YouTube changes often, and
 old versions of yt-dlp stop working.
 
+### With Docker
+
+```bash
+cp .env.example .env        # fill in BOT_TOKEN (and ideally CACHE_CHAT_ID)
+docker compose up -d --build
+docker compose logs -f      # live logs
+```
+
+- The container restarts automatically, including after a server reboot.
+- **Every start updates yt-dlp**, so `docker compose restart` is also the update.
+  A weekly cron job keeps it current:
+  `0 4 * * 1 cd /path/to/sati-bot && docker compose restart`
+- `file_ids.json` lives in the `bot-data` volume and survives rebuilds. To bring
+  over an existing one: `docker compose cp file_ids.json bot:/data/`, then
+  `docker compose restart`.
+- After changing the code: `docker compose up -d --build`.
+- Only one copy of the bot may run at a time, so stop any other copy first.
+
 ## Tags & covers
 
 After downloading, the bot works out the artist and title from the video,
@@ -80,21 +98,33 @@ pattern as `sources.py`.
 Tracks uploaded before this feature keep their old tags. Delete
 `file_ids.json` to re-download them with the new tags.
 
-## Catalog-first search
+## Search
 
-Song searches (private chat and inline) go to the music catalogs first:
-**iTunes** and **Deezer** are searched in parallel (about 0.3–0.5 s), their
-results are interleaved, and the same song listed in both appears once. Results
-show the catalog's clean title, artist and exact length, labelled "iTunes" or
-"Deezer".
+Song searches (private chat and inline) run one search round. **iTunes, Deezer
+and YouTube are searched at the same time**, and the bot waits at most 8 s for
+them. SoundCloud is searched only when YouTube fails, is late or finds nothing.
+An upload that is the same recording as a catalog song is folded into that
+song, so it appears once. Other uploads are listed on their own, which is how
+YouTube-only songs show up. Catalog results keep their clean title, artist and
+length, labelled "iTunes" or "Deezer".
 
-When you pick a catalog track, the bot finds an upload of it: YouTube first,
-then SoundCloud, using the same title/artist/length checks as albums (including
-the same-artist, same-length fallback for translated titles). The file is
-tagged with the catalog's data: album, track number, year, genre and cover.
+Noise such as `lyrics`, `HD`, `(Official Video)`, `текст` and a trailing
+`official video` is removed from the query before any service searches it.
+Version words such as `remix`, `live` and `cover` stay in the search, and
+asking for one counts as a request for that version. Cyrillic and Latin
+spellings match, so `Пекарня` and `Pekarnya` are treated as the same word.
 
-If neither catalog finds anything (beats, obscure uploads, remixes that only
-exist on YouTube), the search falls back to YouTube, then SoundCloud, as before.
+When you pick a catalog track, the bot first tries the uploads it already matched
+to that song during the search, then searches by the catalog's artist and title.
+If neither works, it searches YouTube and SoundCloud with your query and shows
+those uploads as a list, best first. It downloads nothing until you tap one.
+In inline mode, the bot shows an error with a "Show uploads" button instead.
+The file is tagged with the catalog's data: album, track number, year, genre and cover.
+
+If a service fails or is late, the others' results are still shown. Only when
+every service fails does the reply say "😕 Nothing found … — the music services
+didn't answer. Try again in a minute." Lists take about 1–2 s longer than
+before, because YouTube is now part of the first round.
 
 **Automatic pick (private chat):** when a song name is sent, the bot downloads
 the best result straight away if it's sure. That means every word typed is in

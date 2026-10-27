@@ -51,8 +51,9 @@ from telegram.ext import (
 )
 
 from albums import Album, album_tracks, find_uploads, search_albums
-from catalog import catalog_meta, is_catalog_key, search_catalog
-from metadata import TrackMeta, _fold, _normalize, artists_overlap, enrich, guess_artist_title, romanize, same_version
+from catalog import catalog_meta, is_catalog_key
+from metadata import TrackMeta, enrich, guess_artist_title
+from search import SearchFailed, parse_query, pick_confident
 from sources import (
     SOURCES,
     Track,
@@ -62,8 +63,9 @@ from sources import (
     playlist_tracks,
     remember,
     resolve,
-    search_all,
 )
+
+import search as search_pipeline
 
 load_dotenv()
 
@@ -92,6 +94,15 @@ log = logging.getLogger("music-bot")
 
 class TrackError(Exception):
     """A user-facing reason why a track can't be delivered."""
+
+
+class NoAudioMatch(TrackError):
+    """A catalog track has no upload that matches it for sure; ``uploads`` (never empty) are offered instead."""
+
+    def __init__(self, uploads: list[Track], query: str):
+        super().__init__("I couldn't match this track to an upload for sure.")
+        self.uploads = uploads
+        self.query = query
 
 
 class Unavailable(Exception):
@@ -159,14 +170,8 @@ track_locks: dict[str, asyncio.Lock] = {}
 
 
 def search_tracks(query: str, count: int) -> list[Track]:
-    """Search the catalogs (iTunes, Deezer) first; only if they find nothing, the download sources.
-
-    Tracks too long to send are dropped.
-    """
-    found = search_catalog(query, count)
-    if not found:
-        found = search_all(query, count)
-    return [t for t in found if not (t.duration and t.duration > MAX_DURATION)]
+    """Search the catalogs and YouTube together (see search.py); tracks too long to send are dropped."""
+    return [t for t in search_pipeline.search_tracks(query, count) if not (t.duration and t.duration > MAX_DURATION)]
 
 
 def _reject_unsuitable(info: dict, *, incomplete: bool) -> str | None:
@@ -318,14 +323,33 @@ async def download_matching(meta: TrackMeta, workdir: Path, taken: set[str] | No
 async def fetch(key: str, workdir: Path, meta: TrackMeta | None = None) -> Download:
     """Download a track; if that upload is unavailable, download another upload of the same song.
 
-    Catalog tracks (iTunes/Deezer results) have no upload of their own: one is found on YouTube/SoundCloud.
+    Catalog tracks (iTunes/Deezer results) have no upload of their own. They are tried in this order:
+    an upload the search already linked to the track, then a strict catalog search on YouTube/SoundCloud,
+    then (D2) ``NoAudioMatch`` carrying a list of direct uploads, with nothing downloaded automatically.
     """
     if is_catalog_key(key):
-        catalog_tags = await asyncio.to_thread(catalog_meta, key)
-        if catalog_tags is None:
+        tags = await asyncio.to_thread(catalog_meta, key)
+        if tags is None:
             raise TrackError("I couldn't look this track up any more — search for it again.")
-        if download := await download_matching(catalog_tags, workdir):
+        tried: set[str] = set()
+        for up in search_pipeline.linked_uploads(key)[:MAX_ALTERNATIVES]:
+            tried.add(up.key)
+            try:
+                download = await try_download(up.key, workdir, tags)
+            except Unavailable:
+                continue
+            log.info("Downloaded linked upload %s for %s", up.key, key)
             return download
+        if download := await download_matching(tags, workdir, taken=tried):
+            return download
+        q = search_pipeline.origin_query(key) or parse_query(f"{tags.artist} {tags.title}")
+        uploads = [
+            u
+            for u in await asyncio.to_thread(search_pipeline.direct_uploads, q, PAGE_SIZE, tried)
+            if not (u.duration and u.duration > MAX_DURATION)
+        ][:PAGE_SIZE]
+        if uploads:
+            raise NoAudioMatch(uploads, q.raw)
         raise TrackError("I couldn't find this track on YouTube or SoundCloud — try another result.")
 
     try:
@@ -681,51 +705,25 @@ def new_search(context: ContextTypes.DEFAULT_TYPE, query: str, mode: str) -> tup
     return search_id, search
 
 
+def search_failed_text(query: str) -> str:
+    """Message for when every music service failed to answer (as opposed to finding nothing)."""
+    return f"😕 Nothing found for <b>{html.escape(query)}</b> — the music services didn't answer. Try again in a minute."
+
+
 async def open_search(update: Update, context: ContextTypes.DEFAULT_TYPE, query: str, mode: str) -> None:
     status = await update.effective_message.reply_text("🔎 Searching…")
     search_id, search = new_search(context, query, mode)
     try:
         items, has_next = await load_page(search, 0)
+    except SearchFailed:
+        log.warning("Search for %r failed: services didn't answer", query, exc_info=True)
+        await status.edit_text(search_failed_text(query), parse_mode=ParseMode.HTML)
+        return
     except Exception:
         log.exception("Search failed for %r", query)
         await status.edit_text("⚠️ Search failed, please try again.")
         return
     await show_page(status, search_id, search, items, 0, has_next)
-
-
-def _tokens(text: str) -> list[str]:
-    """Words for comparing a query with a result: romanized, lowercase, folded."""
-    return [t for t in (_fold(w) for w in _normalize(romanize(text)).split()) if t]
-
-
-def pick_confident(query: str, tracks: list[Track]) -> Track | None:
-    """The result the user clearly meant, or None if it's worth asking.
-
-    Sure means: every word of the query is in the result's artist + title, it's the version asked for
-    (not a live/remix/… version unless the query says so), and no result by another artist fits too
-    ("bohemian rhapsody" fits Queen and Panic! At The Disco, so that one asks).
-    """
-    want = _tokens(query)
-    if not want:
-        return None
-
-    def fits(track: Track) -> bool:
-        have = _tokens(f"{track.artist} {track.title}")
-        joined = "".join(have)
-        if not all(w in have or (len(w) >= 4 and w in joined) for w in want):
-            return False
-        # The song title itself must be in the query too; "daft punk" alone names no song.
-        title_words = [_fold(w) for w in _normalize(romanize(track.title), drop_brackets=True).split()]
-        typed = "".join(want)
-        return bool(title_words) and all(w in want or w in typed for w in title_words if w)
-
-    fitting = [t for t in tracks[:PAGE_SIZE] if fits(t) and same_version(query, t.title)]
-    if not fitting:
-        return None
-    best = fitting[0]
-    if any(not artists_overlap(best.artist, t.artist) for t in fitting[1:]):
-        return None
-    return best
 
 
 async def search_and_download(update: Update, context: ContextTypes.DEFAULT_TYPE, query: str) -> None:
@@ -735,12 +733,16 @@ async def search_and_download(update: Update, context: ContextTypes.DEFAULT_TYPE
     search_id, search = new_search(context, query, "tracks")
     try:
         items, has_next = await load_page(search, 0)
+    except SearchFailed:
+        log.warning("Search for %r failed: services didn't answer", query, exc_info=True)
+        await status.edit_text(search_failed_text(query), parse_mode=ParseMode.HTML)
+        return
     except Exception:
         log.exception("Search failed for %r", query)
         await status.edit_text("⚠️ Search failed, please try again.")
         return
 
-    if best := pick_confident(query, items):
+    if best := pick_confident(parse_query(query), items, PAGE_SIZE):
         label = f"{best.artist} - {best.title}" if best.artist else best.title
         log.info("Sure about %r: %s (%s)", query, best.key, label)
         await status.edit_text(f"🎯 <b>{html.escape(label)}</b>\n⏳ Downloading…", parse_mode=ParseMode.HTML)
@@ -759,9 +761,18 @@ async def handle_other_results(update: Update, context: ContextTypes.DEFAULT_TYP
     if search is None:
         await query.answer("This search has expired — send the name again.", show_alert=True)
         return
-    await query.answer()
     search["mode"] = "tracks"
-    items, has_next = await load_page(search, 0)
+    try:
+        items, has_next = await load_page(search, 0)
+    except SearchFailed:
+        log.warning("Other results failed for %r: services didn't answer", search["query"], exc_info=True)
+        await query.answer("😕 The music services didn't answer, try again.")
+        return
+    except Exception:
+        log.exception("Loading other results failed for %r", search["query"])
+        await query.answer("⚠️ Couldn't load results, try again.")
+        return
+    await query.answer()
     status = await query.message.reply_text("🔎 Searching…")
     await show_page(status, search_id, search, items, 0, has_next)
 
@@ -870,6 +881,10 @@ async def handle_page(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     # The button shows a spinner until answered, which covers the search time.
     try:
         items, has_next = await load_page(search, page)
+    except SearchFailed:
+        log.warning("Loading page %s failed for %r: services didn't answer", page, search["query"], exc_info=True)
+        await query.answer("😕 The music services didn't answer, try again.")
+        return
     except Exception:
         log.exception("Loading page %s failed for %r", page, search["query"])
         await query.answer("⚠️ Couldn't load results, try again.")
@@ -938,6 +953,15 @@ async def deliver_to_chat(
                 await context.bot.edit_message_reply_markup(chat_id, uploaded_msg, reply_markup=audio_markup)
         else:
             await context.bot.send_audio(chat_id, file_id, reply_markup=audio_markup)
+    except NoAudioMatch as exc:
+        await status.edit_text(
+            f"🤔 I couldn't match <b>{html.escape(label)}</b> to an upload for sure. Is it one of these? Tap one to download it:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton(track_label(u), callback_data=f"dl:{u.key}")] for u in exc.uploads]
+            ),
+        )
+        return False
     except TrackError as exc:
         await status.edit_text(f"❌ {exc}")
         return False
@@ -1247,6 +1271,15 @@ async def handle_chosen_inline(update: Update, context: ContextTypes.DEFAULT_TYP
         await context.bot.edit_message_text(
             f"⚠️ Open @{context.bot.username} and press Start once, then try again.",
             inline_message_id=inline_message_id,
+        )
+        return
+    except NoAudioMatch as exc:
+        await context.bot.edit_message_text(
+            "❌ I couldn't match this track to an upload for sure. Tap below to see the uploads I found.",
+            inline_message_id=inline_message_id,
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🔎 Show uploads", switch_inline_query_current_chat=exc.query)]]
+            ),
         )
         return
     except TrackError as exc:
