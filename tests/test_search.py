@@ -1,5 +1,6 @@
 """Checks for search.search_tracks with fake providers: failure isolation, deadline, fallback and concurrency."""
 
+import threading
 import time
 
 import pytest
@@ -122,3 +123,61 @@ def test_noise_query_sends_same_text(install):
         search_tracks(q, 5)
         seen.append((it.calls[0][0], dz.calls[0][0], yt.calls[0][0]))
     assert seen[0] == seen[1] == ("blinding lights",) * 3
+
+
+def test_soundcloud_fallback_is_bounded(install, make_track, monkeypatch):
+    monkeypatch.setattr(search, "FALLBACK_DEADLINE", 0.2)
+    t = make_track(source="it", id="1", title="Song", artist="Artist")
+    install(itunes=FakeSource([t]), sc=FakeSource(delay=1.0))
+    start = time.monotonic()
+    assert search_tracks("song", 5) == [t]
+    assert time.monotonic() - start < 0.8
+
+
+def test_late_soundcloud_counts_as_failed(install, monkeypatch):
+    monkeypatch.setattr(search, "FALLBACK_DEADLINE", 0.2)
+    boom = RuntimeError("down")
+    install(FakeSource(exc=boom), FakeSource(exc=boom), FakeSource(exc=boom), FakeSource(delay=1.0))
+    start = time.monotonic()
+    with pytest.raises(SearchFailed):
+        search_tracks("song", 5)
+    assert time.monotonic() - start < 0.8
+
+
+def test_link_store_uses_the_lock():
+    results = []
+    worker = threading.Thread(target=lambda: results.append(search.linked_uploads("it:1")))
+    search._lock.acquire()
+    try:
+        worker.start()
+        worker.join(0.1)
+        assert worker.is_alive()
+    finally:
+        search._lock.release()
+    worker.join(2)
+    assert not worker.is_alive()
+    assert results == [[]]
+
+
+def test_link_store_concurrent_writes(make_track):
+    track = make_track(source="yt", id="1", title="Song", artist="Artist")
+    errors = []
+
+    def write(n):
+        try:
+            for i in range(1000):
+                search._remember_links(f"it:{n}-{i}", [track])
+        except Exception as exc:
+            errors.append(exc)
+
+    search._links.clear()
+    try:
+        threads = [threading.Thread(target=write, args=(n,)) for n in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        assert errors == []
+        assert len(search._links) <= 5000
+    finally:
+        search._links.clear()

@@ -76,7 +76,7 @@ class YouTube(Source):
     LINK_RE = re.compile(r"(?:youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|embed/)|youtu\.be/)([\w-]{11})")
 
     def search(self, query: str, count: int) -> list[Track]:
-        opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True}
+        opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True, "socket_timeout": 10}
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(f"ytsearch{count}:{query}", download=False)
 
@@ -119,7 +119,7 @@ class SoundCloud(Source):
     NOT_TRACKS = {"sets", "tracks", "albums", "popular-tracks", "reposts", "likes", "followers", "following"}
 
     def search(self, query: str, count: int) -> list[Track]:
-        opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True}
+        opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True, "socket_timeout": 10}
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(f"scsearch{count}:{query}", download=False)
 

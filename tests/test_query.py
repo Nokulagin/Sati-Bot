@@ -50,3 +50,18 @@ def test_remix_is_a_request_d1():
     query = parse_query("bangarang remix official video")
     assert query.text == "bangarang remix"
     assert query.versions == {"remix"}
+
+
+def test_unclosed_noise_bracket_removed():
+    query = parse_query("Song (Official Video")
+    assert query.text == "Song"
+
+    query = parse_query("Bangarang (Official Remix Video")
+    assert query.text == "Bangarang remix"
+    assert query.versions == {"remix"}
+
+    query = parse_query("Song (Live")
+    assert query.text == "Song (Live"
+
+    query = parse_query("Daft Punk - Get Lucky (Official Audio) HD")
+    assert query.text == "Daft Punk - Get Lucky"
