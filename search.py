@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 import catalog
 import sources
-from metadata import NOISE_BRACKETS, VERSION_WORDS, TrackMeta, _fold, _normalize, artists_overlap, guess_artist_title, match_score, romanize
+from metadata import NOISE_WORDS, NOISE_BRACKETS, VERSION_WORDS, TrackMeta, _fold, _normalize, artists_overlap, guess_artist_title, match_score, romanize
 from sources import Track
 
 log = logging.getLogger("music-bot.search")
@@ -58,6 +58,8 @@ _NOISE_TRAILING = re.compile(
     re.I,
 )
 _SEPARATORS = " -–—|"
+# An unclosed noise bracket at the end of the query: "Song (Official Video" (metadata.NOISE_BRACKETS needs a closing bracket).
+_OPEN_NOISE_BRACKET = re.compile(rf"\s*[(\[【「][^)\]】」]*\b(?:{NOISE_WORDS})\b[^)\]】」]*$", re.I)
 
 
 def _bracket_replacement(match: re.Match) -> str:
@@ -69,6 +71,7 @@ def _bracket_replacement(match: re.Match) -> str:
 def parse_query(raw: str) -> Query:
     raw = raw.strip()
     text = NOISE_BRACKETS.sub(_bracket_replacement, raw)
+    text = _OPEN_NOISE_BRACKET.sub(_bracket_replacement, text)
     text = _NOISE_ANYWHERE.sub(" ", text)
     while True:
         cleaned = " ".join(text.split()).strip(_SEPARATORS)
