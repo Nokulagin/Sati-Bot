@@ -354,9 +354,14 @@ async def fetch(key: str, workdir: Path, meta: TrackMeta | None = None) -> Downl
         original = await asyncio.to_thread(names.original_name, key, tags)
         if original:
             name = (original.artist, original.title)
-            if download := await download_matching(tags, workdir, taken=tried, name=name):
-                log.info("Downloaded %s by its original name %s - %s", key, original.artist, original.title)
-                return download
+            try:
+                download = await download_matching(tags, workdir, taken=tried, name=name)
+            except TrackError as exc:
+                log.info("Original-name upload for %s can't be sent: %s", key, exc)
+            else:
+                if download:
+                    log.info("Downloaded %s by its original name %s - %s", key, original.artist, original.title)
+                    return download
         for up in search_pipeline.linked_uploads(key)[:MAX_ALTERNATIVES]:
             if up.key in tried:
                 continue
