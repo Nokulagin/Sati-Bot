@@ -24,6 +24,7 @@ from sources import Track
 log = logging.getLogger("music-bot.search")
 
 SEARCH_DEADLINE = 8.0  # seconds to wait for the providers before returning what has answered
+MAX_QUERY_CHARS = 200  # longest query parsed: long unclosed brackets make the noise regexes slow, and Telegram's inline switch limit is 256 characters (NoAudioMatch.query)
 FALLBACK_DEADLINE = 5.0  # seconds to wait for the SoundCloud fallback
 YT_MAX_RESULTS = 15  # YouTube and SoundCloud results asked for, at most
 
@@ -34,7 +35,7 @@ class SearchFailed(RuntimeError):
 
 @dataclass(frozen=True)
 class Query:
-    raw: str  # as typed, stripped
+    raw: str  # as typed, stripped, cut to MAX_QUERY_CHARS
     text: str  # sent to every provider: noise removed, whitespace collapsed; never empty
     tokens: tuple[str, ...]  # tokens(text)
     versions: frozenset[str]  # lowercased VERSION_WORDS matches in raw, e.g. frozenset({"live"})
@@ -69,7 +70,7 @@ def _bracket_replacement(match: re.Match) -> str:
 
 
 def parse_query(raw: str) -> Query:
-    raw = raw.strip()
+    raw = raw.strip()[:MAX_QUERY_CHARS].strip()
     text = NOISE_BRACKETS.sub(_bracket_replacement, raw)
     text = _OPEN_NOISE_BRACKET.sub(_bracket_replacement, text)
     text = _NOISE_ANYWHERE.sub(" ", text)

@@ -338,6 +338,9 @@ async def fetch(key: str, workdir: Path, meta: TrackMeta | None = None) -> Downl
                 download = await try_download(up.key, workdir, tags)
             except Unavailable:
                 continue
+            except TrackError as exc:
+                log.info("Linked upload %s for %s can't be sent: %s", up.key, key, exc)
+                continue
             log.info("Downloaded linked upload %s for %s", up.key, key)
             return download
         if download := await download_matching(tags, workdir, taken=tried):
@@ -931,9 +934,11 @@ async def deliver_to_chat(
     status=None,
     audio_markup: InlineKeyboardMarkup | None = None,
 ) -> bool:
-    """Send the track to the chat; returns whether it was delivered.
+    """Send the track to the chat; returns whether the user got an answer to act on.
 
-    ``status`` reuses an existing progress message; ``audio_markup`` goes under the delivered audio.
+    That is true when the audio was sent, or when the list of uploads replaced the status message.
+    ``status`` reuses an existing progress message; ``audio_markup`` goes under the delivered audio
+    (or, when no upload matches, its rows are kept under the list of uploads).
     """
     if status is None:
         status = await context.bot.send_message(
@@ -954,14 +959,15 @@ async def deliver_to_chat(
         else:
             await context.bot.send_audio(chat_id, file_id, reply_markup=audio_markup)
     except NoAudioMatch as exc:
+        rows = [[InlineKeyboardButton(track_label(u), callback_data=f"dl:{u.key}")] for u in exc.uploads]
+        if audio_markup:
+            rows.extend(audio_markup.inline_keyboard)
         await status.edit_text(
             f"🤔 I couldn't match <b>{html.escape(label)}</b> to an upload for sure. Is it one of these? Tap one to download it:",
             parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton(track_label(u), callback_data=f"dl:{u.key}")] for u in exc.uploads]
-            ),
+            reply_markup=InlineKeyboardMarkup(rows),
         )
-        return False
+        return True
     except TrackError as exc:
         await status.edit_text(f"❌ {exc}")
         return False
@@ -1274,13 +1280,16 @@ async def handle_chosen_inline(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
     except NoAudioMatch as exc:
-        await context.bot.edit_message_text(
-            "❌ I couldn't match this track to an upload for sure. Tap below to see the uploads I found.",
-            inline_message_id=inline_message_id,
-            reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("🔎 Show uploads", switch_inline_query_current_chat=exc.query)]]
-            ),
-        )
+        try:
+            await context.bot.edit_message_text(
+                "❌ I couldn't match this track to an upload for sure. Tap below to see the uploads I found.",
+                inline_message_id=inline_message_id,
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("🔎 Show uploads", switch_inline_query_current_chat=exc.query[:256])]]
+                ),
+            )
+        except TelegramError:
+            log.warning("Couldn't show the uploads button for %s", key, exc_info=True)
         return
     except TrackError as exc:
         await context.bot.edit_message_text(f"❌ {exc}", inline_message_id=inline_message_id)
