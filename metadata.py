@@ -1,7 +1,7 @@
 """Look up proper tags (artist, album, cover…) for a downloaded track and write them to the MP3.
 
-Providers are tried in order (iTunes → Deezer → MusicBrainz); the first confident
-match wins. Without a match the file gets cleaned-up YouTube info instead.
+Providers are tried in order (Genius, only with its token → iTunes → Deezer → MusicBrainz); the first confident
+match wins. Fields a Genius match lacks are filled from the next provider that matches. Without a match the file gets cleaned-up YouTube info instead.
 To add a provider, subclass ``Provider`` and add it to ``PROVIDERS``.
 
 Everything here is blocking; the bot calls ``enrich`` from a worker thread.
@@ -42,6 +42,7 @@ class TrackMeta:
     provider: str = "YouTube"
     disc_number: int | None = None
     duration: int | None = None  # seconds; set for album tracks from the catalog
+    filled_from: str | None = None  # provider that filled Genius's gaps (find_metadata only)
 
 
 @dataclass
@@ -301,20 +302,36 @@ def match_score(meta: TrackMeta, duration: int | None, artist: str, title: str, 
     return title_score + artist_score
 
 
-def genius_search(query: str, limit: int = 10, timeout: float | None = None) -> list[dict]:
-    """Song results of a Genius search; [] without GENIUS_ACCESS_TOKEN (no request). The token goes only in the header."""
+def _genius_get(path: str, params: dict | None = None, timeout: float | None = None) -> dict:
+    """GET api.genius.com/<path>; returns the JSON "response". The token goes only in the Authorization header.
+
+    Callers return []/{} without a token before calling this. Errors propagate; their text holds the URL, not the token.
+    """
     token = os.getenv("GENIUS_ACCESS_TOKEN", "").strip()
-    if not token:
-        return []
     kwargs = {} if timeout is None else {"timeout": timeout}
     resp = http.get(
-        "https://api.genius.com/search",
-        params={"q": query},
+        f"https://api.genius.com/{path}",
+        params=params,
         headers={"Authorization": f"Bearer {token}"},
         **kwargs,
     )
     resp.raise_for_status()
-    return [h["result"] for h in resp.json()["response"]["hits"] if h.get("type") == "song"][:limit]
+    return resp.json()["response"]
+
+
+def genius_search(query: str, limit: int = 10, timeout: float | None = None) -> list[dict]:
+    """Song results of a Genius search; [] without GENIUS_ACCESS_TOKEN (no request). The token goes only in the header."""
+    if not os.getenv("GENIUS_ACCESS_TOKEN", "").strip():
+        return []
+    response = _genius_get("search", {"q": query}, timeout)
+    return [h["result"] for h in response["hits"] if h.get("type") == "song"][:limit]
+
+
+def genius_song(song_id: int, timeout: float | None = None) -> dict:
+    """The Genius song record (album, release date…); {} without GENIUS_ACCESS_TOKEN (no request)."""
+    if not os.getenv("GENIUS_ACCESS_TOKEN", "").strip():
+        return {}
+    return _genius_get(f"songs/{song_id}", timeout=timeout)["song"]
 
 
 # --------------------------------------------------------------------------- #
@@ -324,6 +341,9 @@ def genius_search(query: str, limit: int = 10, timeout: float | None = None) -> 
 
 class Provider:
     name: str
+
+    def enabled(self) -> bool:
+        return True
 
     def lookup(self, artist: str, title: str, duration: int | None) -> TrackMeta | None:
         raise NotImplementedError
@@ -337,6 +357,51 @@ class Provider:
             return None
         _, meta, raw = max(scored, key=lambda s: s[0])
         return meta, raw
+
+
+GENIUS_DEFAULT_COVER = "default_cover_image"  # Genius's placeholder art URL contains this
+
+
+class Genius(Provider):
+    name = "Genius"
+
+    def enabled(self) -> bool:
+        return bool(os.getenv("GENIUS_ACCESS_TOKEN", "").strip())
+
+    def lookup(self, artist, title, duration):
+        candidates = []
+        for song in genius_search(f"{artist} {title}"):
+            primary = song["primary_artist"]["name"]  # e.g. "米津玄師 (Kenshi Yonezu)"
+            variants = dict.fromkeys([primary, BRACKETED.sub(" ", primary).strip(), *BRACKETED.findall(primary)])
+            for variant in variants:
+                if variant:
+                    candidates.append((TrackMeta(title=song["title"], artist=variant, provider=self.name), song, None))
+        found = self.best(candidates, artist, title, duration)
+        if not found:
+            return None
+
+        _, song = found
+        primary = song["primary_artist"]["name"]
+        cover = song.get("song_art_image_url") or ""
+        year = (song.get("release_date_components") or {}).get("year")
+        meta = TrackMeta(
+            title=song["title"],
+            artist=BRACKETED.sub(" ", primary).strip() or primary,
+            year=str(year) if year else None,
+            cover_url=None if not cover or GENIUS_DEFAULT_COVER in cover else cover,
+            provider=self.name,
+        )
+        # The search hit lacks the album; fetch it for the winner only.
+        try:
+            details = genius_song(song["id"])
+            album = details.get("album") or {}
+            meta.album = album.get("name")
+            meta.album_artist = (album.get("artist") or {}).get("name")
+            if meta.year is None:
+                meta.year = (details.get("release_date") or "")[:4] or None
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+            log.info("Genius details unavailable for %s: %s", song.get("id"), type(exc).__name__)
+        return meta
 
 
 class ITunes(Provider):
@@ -398,6 +463,73 @@ class Deezer(Provider):
             meta.track_number = http.get(f"https://api.deezer.com/track/{raw['id']}").json().get("track_position")
         except (httpx.HTTPError, KeyError, ValueError) as exc:
             log.info("Deezer details unavailable for %s: %s", raw.get("id"), exc)
+        return meta
+
+
+LASTFM_URL = "https://ws.audioscrobbler.com/2.0/"
+LASTFM_PLACEHOLDER = "2a96cbd8b46e442fc41c2b86b821562f"  # Last.fm's grey star image
+
+
+class LastFm(Provider):
+    name = "Last.fm"
+
+    def enabled(self) -> bool:
+        return bool(os.getenv("LASTFM_API_KEY", "").strip())
+
+    @staticmethod
+    def _call(method: str, **params) -> dict:
+        """GET a Last.fm API method; returns the JSON body.
+
+        The api_key travels in the URL, which httpx puts in its error texts, so every httpx error is
+        re-raised without its text or cause: the key never reaches an exception message or a log record.
+        """
+        key = os.getenv("LASTFM_API_KEY", "").strip()
+        try:
+            resp = http.get(LASTFM_URL, params={"method": method, "api_key": key, "format": "json", **params})
+            resp.raise_for_status()
+            return resp.json()
+        except httpx.HTTPError as exc:
+            reason = f"Last.fm request failed: {type(exc).__name__}"
+            if isinstance(exc, httpx.HTTPStatusError):
+                reason += f" {exc.response.status_code}"
+            raise httpx.HTTPError(reason) from None
+
+    def lookup(self, artist, title, duration):
+        data = self._call("track.search", track=title, artist=artist, limit=10)
+        if "error" in data:
+            return None
+        tracks = data["results"]["trackmatches"]["track"]
+        if isinstance(tracks, dict):
+            tracks = [tracks]
+        candidates = [(TrackMeta(title=t["name"], artist=t["artist"], provider=self.name), t, None) for t in tracks]
+        found = self.best(candidates, artist, title, duration)
+        if not found:
+            return None
+
+        meta, _ = found
+        # The search hit lacks album, genre and length; fetch them for the winner only.
+        try:
+            info = self._call("track.getInfo", track=meta.title, artist=meta.artist, autocorrect=1)
+            if "error" in info:
+                return meta
+            track = info["track"]
+            length = int(track.get("duration") or 0) // 1000 or None
+            if length and match_score(meta, duration, artist, title, length) == 0:
+                return None  # a different recording
+            album = track.get("album") or {}
+            covers = [
+                i["#text"] for i in album.get("image") or [] if i.get("#text") and LASTFM_PLACEHOLDER not in i["#text"]
+            ]
+            position = str((album.get("@attr") or {}).get("position", ""))
+            tags = (track.get("toptags") or {}).get("tag") or []
+            meta.duration = length
+            meta.album = album.get("title")
+            meta.album_artist = album.get("artist")
+            meta.cover_url = covers[-1] if covers else None
+            meta.track_number = int(position) if position.isdigit() else None
+            meta.genre = tags[0]["name"] if tags else None
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+            log.info("Last.fm details unavailable for %r: %s", meta.title, type(exc).__name__)
         return meta
 
 
@@ -492,17 +624,46 @@ class MusicBrainz(Provider):
         )
 
 
-PROVIDERS: list[Provider] = [ITunes(), Deezer(), MusicBrainz()]
+PROVIDERS: list[Provider] = [Genius(), ITunes(), Deezer(), LastFm(), MusicBrainz()]
+
+
+FILL_FIELDS = ("album", "album_artist", "year", "genre", "track_number", "disc_number", "cover_url", "duration")
+
+
+def _try_lookup(provider: Provider, artist: str, title: str, duration: int | None) -> TrackMeta | None:
+    """Call one provider; a network or parsing failure is logged and counts as no match."""
+    try:
+        return provider.lookup(artist, title, duration)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        log.warning("%s lookup failed for %r - %r: %s", provider.name, artist, title, exc)
+        return None
 
 
 def find_metadata(artist: str, title: str, duration: int | None) -> TrackMeta | None:
-    for provider in PROVIDERS:
-        try:
-            if meta := provider.lookup(artist, title, duration):
-                return meta
-        except (httpx.HTTPError, ValueError) as exc:
-            log.warning("%s lookup failed for %r - %r: %s", provider.name, artist, title, exc)
-    return None
+    base = None
+    rest: list[Provider] = []
+    for index, provider in enumerate(PROVIDERS):
+        if not provider.enabled():
+            continue
+        if base := _try_lookup(provider, artist, title, duration):
+            rest = PROVIDERS[index + 1 :]
+            break
+    if base is None or base.provider != "Genius":
+        return base
+    if all(getattr(base, field) is not None for field in FILL_FIELDS):
+        return base
+
+    # Genius's fields win; the next enabled provider that matches (with Genius's names) fills the gaps.
+    for provider in rest:
+        if not provider.enabled():
+            continue
+        if filler := _try_lookup(provider, base.artist, base.title, duration):
+            for field in FILL_FIELDS:
+                if getattr(base, field) is None:
+                    setattr(base, field, getattr(filler, field))
+            base.filled_from = filler.provider
+            break
+    return base
 
 
 # --------------------------------------------------------------------------- #
@@ -574,7 +735,8 @@ def enrich(
             meta = TrackMeta(title=title or info.get("title") or "Unknown title", artist=artist)
 
     meta.title = english_title(meta.title)
-    log.info("Tags for %s from %s: %s - %s (%s)", info.get("id"), meta.provider, meta.artist, meta.title, meta.album)
+    gaps = f" (gaps from {meta.filled_from})" if meta.filled_from else ""
+    log.info("Tags for %s from %s%s: %s - %s (%s)", info.get("id"), meta.provider, gaps, meta.artist, meta.title, meta.album)
 
     source_image = None
     if meta.cover_url and _download(meta.cover_url, workdir / "cover_src"):
