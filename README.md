@@ -66,7 +66,7 @@ removing noise like "(Official Video)" or "[Lyrics]", and looks the song up in
 **Genius**, then **iTunes**, **Deezer**, **Last.fm** and **MusicBrainz**, in that
 order. Genius and Last.fm need their optional keys (`GENIUS_ACCESS_TOKEN`,
 `LASTFM_API_KEY`) and are skipped without them. The first confident match
-(same title, a shared artist name, length within 10 s) provides the title,
+(same title, a shared artist name, and a length within 10 s when the provider knows the length) provides the title,
 artist, album, album artist, year, genre, track number and a square cover of up
 to 1000 px. These are written into the MP3 with mutagen. Genius's fields win;
 whatever Genius lacks is filled in from the next matching provider. The Genius

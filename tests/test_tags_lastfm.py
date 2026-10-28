@@ -154,6 +154,25 @@ def test_lastfm_broken_info_keeps_search_fields(monkeypatch, caplog):
     assert any("details unavailable" in r.getMessage() and "KeyError" in r.getMessage() for r in caplog.records)
 
 
+def test_lastfm_late_broken_info_sets_nothing_m3r1(monkeypatch, caplog):
+    info = {"track": {**INFO["track"], "toptags": {"tag": [{"url": "x"}]}}}
+    install(monkeypatch, {"audioscrobbler": lastfm(SEARCH, info)})
+    with caplog.at_level(logging.INFO):
+        meta = metadata.LastFm().lookup("Kenshi Yonezu", "Lemon", 255)
+    assert meta is not None
+    assert (meta.title, meta.artist) == ("Lemon", "Kenshi Yonezu")
+    assert meta.duration is None
+    assert meta.album is None and meta.album_artist is None
+    assert meta.cover_url is None and meta.track_number is None and meta.genre is None
+    assert any("details unavailable" in r.getMessage() and "KeyError" in r.getMessage() for r in caplog.records)
+
+
+def test_lastfm_broken_info_still_rejects_other_length(monkeypatch):
+    info = {"track": {**INFO["track"], "duration": "600000", "toptags": {"tag": [{"url": "x"}]}}}
+    install(monkeypatch, {"audioscrobbler": lastfm(SEARCH, info)})
+    assert metadata.LastFm().lookup("Kenshi Yonezu", "Lemon", 255) is None
+
+
 def test_lastfm_key_never_in_logs_or_errors(monkeypatch, caplog):
     url = f"https://ws.audioscrobbler.com/2.0/?method=track.search&api_key={KEY}&format=json"
     calls = install(monkeypatch, {"audioscrobbler": status_error(url, 403)})

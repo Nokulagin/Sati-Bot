@@ -1,7 +1,7 @@
 """Look up proper tags (artist, album, cover…) for a downloaded track and write them to the MP3.
 
-Providers are tried in order (Genius, only with its token → iTunes → Deezer → MusicBrainz); the first confident
-match wins. Fields a Genius match lacks are filled from the next provider that matches. Without a match the file gets cleaned-up YouTube info instead.
+Providers are tried in order (Genius, only with its token → iTunes → Deezer → Last.fm, only with its key →
+MusicBrainz); the first confident match wins. Fields a Genius match lacks are filled from the next provider that matches. Without a match the file gets cleaned-up YouTube info instead.
 To add a provider, subclass ``Provider`` and add it to ``PROVIDERS``.
 
 Everything here is blocking; the bot calls ``enrich`` from a worker thread.
@@ -522,12 +522,18 @@ class LastFm(Provider):
             ]
             position = str((album.get("@attr") or {}).get("position", ""))
             tags = (track.get("toptags") or {}).get("tag") or []
+            # Compute everything first, assign together: a late error must not leave meta half-set.
+            album_title = album.get("title")
+            album_artist = album.get("artist")
+            cover_url = covers[-1] if covers else None
+            track_number = int(position) if position.isdigit() else None
+            genre = tags[0]["name"] if tags else None
             meta.duration = length
-            meta.album = album.get("title")
-            meta.album_artist = album.get("artist")
-            meta.cover_url = covers[-1] if covers else None
-            meta.track_number = int(position) if position.isdigit() else None
-            meta.genre = tags[0]["name"] if tags else None
+            meta.album = album_title
+            meta.album_artist = album_artist
+            meta.cover_url = cover_url
+            meta.track_number = track_number
+            meta.genre = genre
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
             log.info("Last.fm details unavailable for %r: %s", meta.title, type(exc).__name__)
         return meta
