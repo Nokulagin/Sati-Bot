@@ -466,6 +466,73 @@ class Deezer(Provider):
         return meta
 
 
+LASTFM_URL = "https://ws.audioscrobbler.com/2.0/"
+LASTFM_PLACEHOLDER = "2a96cbd8b46e442fc41c2b86b821562f"  # Last.fm's grey star image
+
+
+class LastFm(Provider):
+    name = "Last.fm"
+
+    def enabled(self) -> bool:
+        return bool(os.getenv("LASTFM_API_KEY", "").strip())
+
+    @staticmethod
+    def _call(method: str, **params) -> dict:
+        """GET a Last.fm API method; returns the JSON body.
+
+        The api_key travels in the URL, which httpx puts in its error texts, so every httpx error is
+        re-raised without its text or cause: the key never reaches an exception message or a log record.
+        """
+        key = os.getenv("LASTFM_API_KEY", "").strip()
+        try:
+            resp = http.get(LASTFM_URL, params={"method": method, "api_key": key, "format": "json", **params})
+            resp.raise_for_status()
+            return resp.json()
+        except httpx.HTTPError as exc:
+            reason = f"Last.fm request failed: {type(exc).__name__}"
+            if isinstance(exc, httpx.HTTPStatusError):
+                reason += f" {exc.response.status_code}"
+            raise httpx.HTTPError(reason) from None
+
+    def lookup(self, artist, title, duration):
+        data = self._call("track.search", track=title, artist=artist, limit=10)
+        if "error" in data:
+            return None
+        tracks = data["results"]["trackmatches"]["track"]
+        if isinstance(tracks, dict):
+            tracks = [tracks]
+        candidates = [(TrackMeta(title=t["name"], artist=t["artist"], provider=self.name), t, None) for t in tracks]
+        found = self.best(candidates, artist, title, duration)
+        if not found:
+            return None
+
+        meta, _ = found
+        # The search hit lacks album, genre and length; fetch them for the winner only.
+        try:
+            info = self._call("track.getInfo", track=meta.title, artist=meta.artist, autocorrect=1)
+            if "error" in info:
+                return meta
+            track = info["track"]
+            length = int(track.get("duration") or 0) // 1000 or None
+            if length and match_score(meta, duration, artist, title, length) == 0:
+                return None  # a different recording
+            album = track.get("album") or {}
+            covers = [
+                i["#text"] for i in album.get("image") or [] if i.get("#text") and LASTFM_PLACEHOLDER not in i["#text"]
+            ]
+            position = str((album.get("@attr") or {}).get("position", ""))
+            tags = (track.get("toptags") or {}).get("tag") or []
+            meta.duration = length
+            meta.album = album.get("title")
+            meta.album_artist = album.get("artist")
+            meta.cover_url = covers[-1] if covers else None
+            meta.track_number = int(position) if position.isdigit() else None
+            meta.genre = tags[0]["name"] if tags else None
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+            log.info("Last.fm details unavailable for %r: %s", meta.title, type(exc).__name__)
+        return meta
+
+
 class MusicBrainz(Provider):
     name = "MusicBrainz"
     _lock = threading.Lock()
@@ -557,7 +624,7 @@ class MusicBrainz(Provider):
         )
 
 
-PROVIDERS: list[Provider] = [Genius(), ITunes(), Deezer(), MusicBrainz()]
+PROVIDERS: list[Provider] = [Genius(), ITunes(), Deezer(), LastFm(), MusicBrainz()]
 
 
 FILL_FIELDS = ("album", "album_artist", "year", "genre", "track_number", "disc_number", "cover_url", "duration")
