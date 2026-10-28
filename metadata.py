@@ -301,6 +301,20 @@ def match_score(meta: TrackMeta, duration: int | None, artist: str, title: str, 
     return title_score + artist_score
 
 
+def genius_search(query: str, limit: int = 10) -> list[dict]:
+    """Song results of a Genius search; [] without GENIUS_ACCESS_TOKEN (no request). The token goes only in the header."""
+    token = os.getenv("GENIUS_ACCESS_TOKEN", "").strip()
+    if not token:
+        return []
+    resp = http.get(
+        "https://api.genius.com/search",
+        params={"q": query},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    resp.raise_for_status()
+    return [h["result"] for h in resp.json()["response"]["hits"] if h.get("type") == "song"][:limit]
+
+
 # --------------------------------------------------------------------------- #
 # Providers
 # --------------------------------------------------------------------------- #
