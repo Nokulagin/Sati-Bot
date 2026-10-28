@@ -3,6 +3,7 @@
 import concurrent.futures
 import logging
 import threading
+import time
 import unicodedata
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -30,6 +31,8 @@ log = logging.getLogger("music-bot.names")
 JP_STOREFRONT = {"country": "jp", "lang": "ja_jp"}
 
 NAME_DEADLINE = 4.0  # seconds both lookups together may take; read at call time
+NAME_REQUEST_TIMEOUT = 2.0  # seconds per HTTP request of a name lookup; read at call time
+NAME_BACKOFF = 60.0  # seconds a source is skipped after it failed or was late; read at call time
 _NAMES_MAX = 5000
 
 
@@ -41,7 +44,11 @@ class OriginalName:
 
 
 def is_native(text: str) -> bool:
-    """True if the text has any letter outside the Latin script (Japanese, Cyrillic, Hangul...)."""
+    """True if the text has any letter outside the Latin script (Japanese, Cyrillic, Hangul...).
+
+    The text is NFKC-normalized first: fullwidth Latin ("Ｌｅｍｏｎ") is Latin, half-width katakana is native.
+    """
+    text = unicodedata.normalize("NFKC", text)
     return any(ch.isalpha() and not unicodedata.name(ch, "").startswith("LATIN") for ch in text)
 
 
@@ -68,7 +75,7 @@ def native_part(text: str) -> str | None:
 def itunes_original(key: str, meta: TrackMeta) -> OriginalName | None:
     """The name iTunes's Japanese storefront sells the track under, if it is not Latin; None otherwise."""
     if key.startswith("it:"):
-        resp = http.get("https://itunes.apple.com/lookup", params={"id": key[3:], **JP_STOREFRONT})
+        resp = http.get("https://itunes.apple.com/lookup", params={"id": key[3:], **JP_STOREFRONT}, timeout=NAME_REQUEST_TIMEOUT)
         resp.raise_for_status()
         found = next((r for r in resp.json().get("results", []) if r.get("trackName")), None)
         if found:
@@ -80,6 +87,7 @@ def itunes_original(key: str, meta: TrackMeta) -> OriginalName | None:
     resp = http.get(
         "https://itunes.apple.com/search",
         params={"term": f"{meta.artist} {meta.title}", "entity": "song", "limit": 10, **JP_STOREFRONT},
+        timeout=NAME_REQUEST_TIMEOUT,
     )
     resp.raise_for_status()
     for r in resp.json().get("results", []):
@@ -95,7 +103,7 @@ def itunes_original(key: str, meta: TrackMeta) -> OriginalName | None:
 
 def genius_original(meta: TrackMeta) -> OriginalName | None:
     """The original-script name Genius has for the track; the first hit with the same artist and title decides."""
-    for song in genius_search(f"{meta.artist} {meta.title}"):
+    for song in genius_search(f"{meta.artist} {meta.title}", timeout=NAME_REQUEST_TIMEOUT):
         primary = song["primary_artist"]["name"]
         variants = {primary, BRACKETED.sub(" ", primary).strip(), *BRACKETED.findall(primary)}
         if not any(artists_overlap(meta.artist, v) for v in variants if v):
@@ -111,7 +119,8 @@ def genius_original(meta: TrackMeta) -> OriginalName | None:
 _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="names")
 
 _names: OrderedDict[str, OriginalName | None] = OrderedDict()  # key -> answer; None means "no original name"
-_lock = threading.Lock()  # guards _names only; never held across a lookup
+_skip_until: dict[str, float] = {}  # source -> time.monotonic() until which it is skipped
+_lock = threading.Lock()  # guards _names and _skip_until; never held across a lookup
 
 
 def _failure_detail(exc: Exception) -> str:
@@ -129,6 +138,7 @@ def original_name(key: str, meta: TrackMeta) -> OriginalName | None:
     an answer equal to the catalog name (compared with _normalize, not _fold: "Хочешь" and "Hochesh" are different
     YouTube searches) is skipped. If iTunes's answer equals the catalog name but Genius's differs, Genius's is used.
     The result, None included, is cached unless a lookup failed or was late. Skipped when the title is already native.
+    A source that failed or was late is not asked for NAME_BACKOFF seconds; a skipped source counts as failed.
     """
     if is_native(meta.title):
         return None
@@ -137,24 +147,39 @@ def original_name(key: str, meta: TrackMeta) -> OriginalName | None:
             _names.move_to_end(key)
             return _names[key]
 
-    futures = {
-        "iTunes": _pool.submit(itunes_original, key, meta),
-        "Genius": _pool.submit(genius_original, meta),
-    }
+    failed = False
+    futures: dict[str, concurrent.futures.Future] = {}
+    with _lock:
+        now = time.monotonic()
+        skipped = {n for n in ("iTunes", "Genius") if _skip_until.get(n, 0) > now}
+    if "iTunes" in skipped:
+        failed = True
+    else:
+        futures["iTunes"] = _pool.submit(itunes_original, key, meta)
+    if "Genius" in skipped:
+        failed = True
+    else:
+        futures["Genius"] = _pool.submit(genius_original, meta)
+    if not futures:
+        return None
+
     _, not_done = concurrent.futures.wait(futures.values(), timeout=NAME_DEADLINE)
 
-    failed = False
     answers: list[OriginalName | None] = []
     for name, future in futures.items():
         if future in not_done:
             log.info("original-name lookup late for %s: %s", key, name)
             future.cancel()  # best effort: a running call cannot be cancelled
             failed = True
+            with _lock:
+                _skip_until[name] = time.monotonic() + NAME_BACKOFF
             continue
         try:
             answers.append(future.result())
         except Exception as exc:
             failed = True
+            with _lock:
+                _skip_until[name] = time.monotonic() + NAME_BACKOFF
             log.warning("%s original-name lookup failed for %s: %s", name, key, _failure_detail(exc))
 
     catalog_name = _normalize(f"{meta.artist} {meta.title}")

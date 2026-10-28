@@ -19,8 +19,10 @@ GENIUS = OriginalName("ヨアソビ", "群青", "Genius")
 @pytest.fixture(autouse=True)
 def clear_cache():
     names._names.clear()
+    names._skip_until.clear()
     yield
     names._names.clear()
+    names._skip_until.clear()
 
 
 def fake(result=None, delay=0.0, raises=None):
@@ -126,5 +128,54 @@ def test_failure_not_cached(monkeypatch):
     install(monkeypatch, it, ge)
     names.original_name(KEY, META)
     assert KEY not in names._names
+    names._skip_until.clear()  # the failed source is in backoff; this test is about the cache
     names.original_name(KEY, META)
     assert len(it.calls) == 2 and len(ge.calls) == 2
+
+
+def test_failed_source_backed_off_m4r1(monkeypatch):
+    it, ge = fake(raises=RuntimeError("down")), fake(GENIUS)
+    install(monkeypatch, it, ge)
+    assert names.original_name("it:A", META) == GENIUS
+    assert names.original_name("it:B", META) == GENIUS
+    assert len(it.calls) == 1  # not asked for key B
+    assert len(ge.calls) == 2
+    assert "it:B" not in names._names  # a skipped source counts as failed
+
+
+def test_late_source_backed_off(monkeypatch):
+    monkeypatch.setattr(names, "NAME_DEADLINE", 0.2)
+    it, ge = fake(ITUNES, delay=0.5), fake(GENIUS)
+    install(monkeypatch, it, ge)
+    assert names.original_name("it:A", META) == GENIUS
+    start = time.monotonic()
+    assert names.original_name("it:B", META) == GENIUS
+    assert time.monotonic() - start < 0.15
+    assert len(it.calls) == 1 and len(ge.calls) == 2
+
+
+def test_both_backed_off_returns_none_at_once(monkeypatch):
+    it, ge = fake(ITUNES), fake(GENIUS)
+    install(monkeypatch, it, ge)
+    until = time.monotonic() + 60
+    names._skip_until.update({"iTunes": until, "Genius": until})
+    start = time.monotonic()
+    assert names.original_name(KEY, META) is None
+    assert time.monotonic() - start < names.NAME_DEADLINE / 4
+    assert not it.calls and not ge.calls
+    assert not names._names
+
+
+def test_backoff_expires(monkeypatch):
+    it, ge = fake(ITUNES), fake(GENIUS)
+    install(monkeypatch, it, ge)
+    names._skip_until["iTunes"] = time.monotonic() - 1
+    assert names.original_name(KEY, META) == ITUNES
+    assert len(it.calls) == 1
+
+    monkeypatch.setattr(names, "NAME_BACKOFF", 0)
+    it2 = fake(raises=RuntimeError("down"))
+    install(monkeypatch, it2, ge)
+    names.original_name("it:A", META)
+    names.original_name("it:B", META)
+    assert len(it2.calls) == 2

@@ -4,8 +4,17 @@ import httpx
 import pytest
 
 import metadata
+import names
 from metadata import TrackMeta
 from names import OriginalName, genius_original, itunes_original
+
+
+class Calls(list):
+    """Recorded (url, params, headers) tuples; .timeouts holds each request's timeout."""
+
+    def __init__(self):
+        super().__init__()
+        self.timeouts = []
 
 
 class FakeResponse:
@@ -23,10 +32,11 @@ class FakeResponse:
 
 def install(monkeypatch, *responses, status: int = 200):
     """Patch metadata.http.get to return the canned JSON bodies in order; returns the recorded (url, params, headers)."""
-    calls, queue = [], list(responses)
+    calls, queue = Calls(), list(responses)
 
-    def fake(url, params=None, headers=None):
+    def fake(url, params=None, headers=None, timeout=None):
         calls.append((url, params, headers))
+        calls.timeouts.append(timeout)
         return FakeResponse(queue.pop(0), status)
 
     monkeypatch.setattr(metadata.http, "get", fake)
@@ -130,3 +140,16 @@ def test_genius_http_error_propagates(monkeypatch):
     install(monkeypatch, {}, status=401)
     with pytest.raises(httpx.HTTPStatusError):
         genius_original(GUNJOU)
+
+
+def test_name_requests_use_short_timeout(monkeypatch):
+    monkeypatch.setenv("GENIUS_ACCESS_TOKEN", "x")
+    calls = install(monkeypatch, itunes_json(), itunes_json(), genius_json())
+    itunes_original("it:1", GUNJOU)  # lookup, then search
+    genius_original(GUNJOU)
+    assert [c[0] for c in calls] == [
+        "https://itunes.apple.com/lookup",
+        "https://itunes.apple.com/search",
+        "https://api.genius.com/search",
+    ]
+    assert calls.timeouts == [names.NAME_REQUEST_TIMEOUT] * 3
