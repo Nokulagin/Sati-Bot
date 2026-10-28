@@ -338,6 +338,9 @@ async def fetch(key: str, workdir: Path, meta: TrackMeta | None = None) -> Downl
                 download = await try_download(up.key, workdir, tags)
             except Unavailable:
                 continue
+            except TrackError as exc:
+                log.info("Linked upload %s for %s can't be sent: %s", up.key, key, exc)
+                continue
             log.info("Downloaded linked upload %s for %s", up.key, key)
             return download
         if download := await download_matching(tags, workdir, taken=tried):

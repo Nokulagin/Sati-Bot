@@ -33,6 +33,7 @@ class Fakes:
         self.matching_calls = 0
         self.direct_calls: list[tuple] = []
         self.unavailable: set[str] = set()
+        self.too_long: set[str] = set()
         self.matching_result = None
         self.direct_result: list[Track] = []
 
@@ -46,6 +47,8 @@ def fakes(monkeypatch: pytest.MonkeyPatch, bot: ModuleType) -> Fakes:
         f.try_calls.append(key)
         if key in f.unavailable:
             raise bot.Unavailable()
+        if key in f.too_long:
+            raise bot.TrackError("too long")
         return SENTINEL
 
     async def fake_download_matching(meta, workdir, taken=None):
@@ -92,6 +95,31 @@ def test_unavailable_linked_upload_excluded_later(monkeypatch, bot, fakes) -> No
     [(q, count, exclude)] = fakes.direct_calls
     assert u1.key in exclude
     assert q == query
+
+
+def test_linked_upload_track_error_moves_on_m2r3(monkeypatch, bot, fakes) -> None:
+    u1 = _track("yt", "u1")
+    u2 = _track("yt", "u2")
+    monkeypatch.setattr(search, "linked_uploads", lambda key: [u1, u2])
+    fakes.too_long.add(u1.key)
+
+    assert _fetch(bot) is SENTINEL
+    assert fakes.try_calls == [u1.key, u2.key]
+
+
+def test_linked_upload_track_error_reaches_d2(monkeypatch, bot, fakes) -> None:
+    u1 = _track("yt", "u1")
+    query = parse_query("5opka pekarnya")
+    monkeypatch.setattr(search, "linked_uploads", lambda key: [u1])
+    monkeypatch.setattr(search, "origin_query", lambda key: query)
+    fakes.too_long.add(u1.key)
+
+    with pytest.raises(bot.TrackError):
+        _fetch(bot)
+
+    assert fakes.matching_calls == 1
+    [(q, count, exclude)] = fakes.direct_calls
+    assert u1.key in exclude
 
 
 def test_no_match_lists_uploads_without_download_d2(monkeypatch, bot, fakes) -> None:
