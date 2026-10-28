@@ -104,3 +104,40 @@ def test_other_errors_keep_generic_message(bot, monkeypatch):
     context = SimpleNamespace(user_data={})
     asyncio.run(bot.open_search(update, context, "a<b", "tracks"))
     status.edit_text.assert_awaited_once_with("⚠️ Search failed, please try again.")
+
+
+def _auto_pick_setup(bot, monkeypatch, make_track, exc_factory):
+    item = make_track(id="a", title="Song", artist="Artist")
+    upload = make_track(source="sc", id="b", title="Song", artist="Artist")
+
+    async def fake_load_page(search, page):
+        return [item], False
+
+    async def fake_get_file_id(bot_api, key, upload_chat_id):
+        raise exc_factory(upload)
+
+    show_page = AsyncMock()
+    monkeypatch.setattr(bot, "load_page", fake_load_page)
+    monkeypatch.setattr(bot, "pick_confident", lambda parsed, items, page_size: item)
+    monkeypatch.setattr(bot, "get_file_id", fake_get_file_id)
+    monkeypatch.setattr(bot, "show_page", show_page)
+    update, status = _message_update()
+    update.effective_message.chat_id = 1
+    update.effective_message.message_id = 2
+    context = SimpleNamespace(user_data={}, bot=AsyncMock())
+    return update, context, show_page
+
+
+def test_auto_pick_no_audio_match_shows_one_list_m2r1(bot, monkeypatch, make_track):
+    update, context, show_page = _auto_pick_setup(
+        bot, monkeypatch, make_track, lambda upload: bot.NoAudioMatch([upload], "q")
+    )
+    asyncio.run(bot.search_and_download(update, context, "q"))
+    update.effective_message.reply_text.assert_awaited_once()  # only the "Searching…" status
+    show_page.assert_not_awaited()
+
+
+def test_auto_pick_track_error_still_shows_list(bot, monkeypatch, make_track):
+    update, context, show_page = _auto_pick_setup(bot, monkeypatch, make_track, lambda upload: bot.TrackError("x"))
+    asyncio.run(bot.search_and_download(update, context, "q"))
+    show_page.assert_awaited_once()
