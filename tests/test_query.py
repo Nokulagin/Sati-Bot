@@ -1,5 +1,8 @@
 """Checks for search.parse_query and tokens: noise is removed, version words and real titles are kept."""
 
+import time
+
+import search
 from search import parse_query, tokens
 
 
@@ -65,3 +68,15 @@ def test_unclosed_noise_bracket_removed():
 
     query = parse_query("Daft Punk - Get Lucky (Official Audio) HD")
     assert query.text == "Daft Punk - Get Lucky"
+
+
+def test_long_query_capped_and_fast():
+    start = time.perf_counter()
+    q = parse_query("(lyrics " * 500)
+    assert time.perf_counter() - start < 0.5
+    assert len(q.raw) <= search.MAX_QUERY_CHARS
+
+
+def test_short_query_unchanged_by_cap():
+    raw = "a" * 199
+    assert parse_query(raw).raw == raw
