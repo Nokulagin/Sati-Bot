@@ -1,6 +1,6 @@
 """Look up proper tags (artist, album, cover…) for a downloaded track and write them to the MP3.
 
-Providers are tried in order (iTunes → Deezer → MusicBrainz); the first confident
+Providers are tried in order (Genius, only with its token → iTunes → Deezer → MusicBrainz); the first confident
 match wins. Without a match the file gets cleaned-up YouTube info instead.
 To add a provider, subclass ``Provider`` and add it to ``PROVIDERS``.
 
@@ -301,20 +301,36 @@ def match_score(meta: TrackMeta, duration: int | None, artist: str, title: str, 
     return title_score + artist_score
 
 
-def genius_search(query: str, limit: int = 10, timeout: float | None = None) -> list[dict]:
-    """Song results of a Genius search; [] without GENIUS_ACCESS_TOKEN (no request). The token goes only in the header."""
+def _genius_get(path: str, params: dict | None = None, timeout: float | None = None) -> dict:
+    """GET api.genius.com/<path>; returns the JSON "response". The token goes only in the Authorization header.
+
+    Callers return []/{} without a token before calling this. Errors propagate; their text holds the URL, not the token.
+    """
     token = os.getenv("GENIUS_ACCESS_TOKEN", "").strip()
-    if not token:
-        return []
     kwargs = {} if timeout is None else {"timeout": timeout}
     resp = http.get(
-        "https://api.genius.com/search",
-        params={"q": query},
+        f"https://api.genius.com/{path}",
+        params=params,
         headers={"Authorization": f"Bearer {token}"},
         **kwargs,
     )
     resp.raise_for_status()
-    return [h["result"] for h in resp.json()["response"]["hits"] if h.get("type") == "song"][:limit]
+    return resp.json()["response"]
+
+
+def genius_search(query: str, limit: int = 10, timeout: float | None = None) -> list[dict]:
+    """Song results of a Genius search; [] without GENIUS_ACCESS_TOKEN (no request). The token goes only in the header."""
+    if not os.getenv("GENIUS_ACCESS_TOKEN", "").strip():
+        return []
+    response = _genius_get("search", {"q": query}, timeout)
+    return [h["result"] for h in response["hits"] if h.get("type") == "song"][:limit]
+
+
+def genius_song(song_id: int, timeout: float | None = None) -> dict:
+    """The Genius song record (album, release date…); {} without GENIUS_ACCESS_TOKEN (no request)."""
+    if not os.getenv("GENIUS_ACCESS_TOKEN", "").strip():
+        return {}
+    return _genius_get(f"songs/{song_id}", timeout=timeout)["song"]
 
 
 # --------------------------------------------------------------------------- #
@@ -324,6 +340,9 @@ def genius_search(query: str, limit: int = 10, timeout: float | None = None) -> 
 
 class Provider:
     name: str
+
+    def enabled(self) -> bool:
+        return True
 
     def lookup(self, artist: str, title: str, duration: int | None) -> TrackMeta | None:
         raise NotImplementedError
@@ -337,6 +356,51 @@ class Provider:
             return None
         _, meta, raw = max(scored, key=lambda s: s[0])
         return meta, raw
+
+
+GENIUS_DEFAULT_COVER = "default_cover_image"  # Genius's placeholder art URL contains this
+
+
+class Genius(Provider):
+    name = "Genius"
+
+    def enabled(self) -> bool:
+        return bool(os.getenv("GENIUS_ACCESS_TOKEN", "").strip())
+
+    def lookup(self, artist, title, duration):
+        candidates = []
+        for song in genius_search(f"{artist} {title}"):
+            primary = song["primary_artist"]["name"]  # e.g. "米津玄師 (Kenshi Yonezu)"
+            variants = dict.fromkeys([primary, BRACKETED.sub(" ", primary).strip(), *BRACKETED.findall(primary)])
+            for variant in variants:
+                if variant:
+                    candidates.append((TrackMeta(title=song["title"], artist=variant, provider=self.name), song, None))
+        found = self.best(candidates, artist, title, duration)
+        if not found:
+            return None
+
+        _, song = found
+        primary = song["primary_artist"]["name"]
+        cover = song.get("song_art_image_url") or ""
+        year = (song.get("release_date_components") or {}).get("year")
+        meta = TrackMeta(
+            title=song["title"],
+            artist=BRACKETED.sub(" ", primary).strip() or primary,
+            year=str(year) if year else None,
+            cover_url=None if not cover or GENIUS_DEFAULT_COVER in cover else cover,
+            provider=self.name,
+        )
+        # The search hit lacks the album; fetch it for the winner only.
+        try:
+            details = genius_song(song["id"])
+            album = details.get("album") or {}
+            meta.album = album.get("name")
+            meta.album_artist = (album.get("artist") or {}).get("name")
+            if meta.year is None:
+                meta.year = (details.get("release_date") or "")[:4] or None
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+            log.info("Genius details unavailable for %s: %s", song.get("id"), type(exc).__name__)
+        return meta
 
 
 class ITunes(Provider):
@@ -492,15 +556,17 @@ class MusicBrainz(Provider):
         )
 
 
-PROVIDERS: list[Provider] = [ITunes(), Deezer(), MusicBrainz()]
+PROVIDERS: list[Provider] = [Genius(), ITunes(), Deezer(), MusicBrainz()]
 
 
 def find_metadata(artist: str, title: str, duration: int | None) -> TrackMeta | None:
     for provider in PROVIDERS:
+        if not provider.enabled():
+            continue
         try:
             if meta := provider.lookup(artist, title, duration):
                 return meta
-        except (httpx.HTTPError, ValueError) as exc:
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             log.warning("%s lookup failed for %r - %r: %s", provider.name, artist, title, exc)
     return None
 
