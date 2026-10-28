@@ -120,6 +120,7 @@ def test_genius_first_with_token(monkeypatch):
     assert meta.year == "2018"
     assert meta.album == "Lemon"
     assert meta.album_artist == "米津玄師"
+    assert meta.filled_from is None
     assert [url for url, _, _ in calls[:2]] == ["https://api.genius.com/search", "https://api.genius.com/songs/1"]
     # iTunes is asked only as a filler for Genius's gaps, with Genius's names.
     itunes = [params for url, params, _ in calls if "itunes" in url]
