@@ -65,6 +65,7 @@ from sources import (
     resolve,
 )
 
+import names
 import search as search_pipeline
 
 load_dotenv()
@@ -260,13 +261,23 @@ async def try_download(key: str, workdir: Path, meta: TrackMeta | None = None) -
 
 
 async def candidate_uploads(
-    artist: str, title: str, duration: int | None, exclude: set[str], first_avoid: str | None = None, loose: bool = False
+    artist: str,
+    title: str,
+    duration: int | None,
+    exclude: set[str],
+    first_avoid: str | None = None,
+    loose: bool = False,
+    only: str | None = None,
 ):
     """Yield matching uploads of a song, source by source (searching lazily).
 
     Sources go in priority order; ``first_avoid`` (the source that just failed) is moved to the end.
+    With ``only`` (a source key such as "yt"), just that source is searched.
     """
-    order = [s for s in SOURCES.values() if s.key != first_avoid] + [s for s in SOURCES.values() if s.key == first_avoid]
+    if only is not None:
+        order = [SOURCES[only]]
+    else:
+        order = [s for s in SOURCES.values() if s.key != first_avoid] + [s for s in SOURCES.values() if s.key == first_avoid]
     for source in order:
         for track in await asyncio.to_thread(find_uploads, artist, title, duration, exclude, [source], 6, loose):
             yield track
@@ -296,14 +307,21 @@ async def describe(key: str) -> tuple[str, str, int | None] | None:
     return (artist, title, duration) if artist and title else None
 
 
-async def download_matching(meta: TrackMeta, workdir: Path, taken: set[str] | None = None) -> Download | None:
+async def download_matching(
+    meta: TrackMeta, workdir: Path, taken: set[str] | None = None, name: tuple[str, str] | None = None
+) -> Download | None:
     """Find an upload of a catalog track (YouTube, then SoundCloud) and download it, tagged with ``meta``.
 
     ``taken`` holds uploads already used (for other tracks of the same album) and is updated.
+    With ``name`` (artist, title in the song's own language, D5), only YouTube is searched, under that name;
+    the tags still come from ``meta`` (D4).
     """
     tried = 0
+    artist, title = name or (meta.artist, meta.title)
     # Loose: same artist + same length also counts, for tracks listed under a translated title.
-    async for upload in candidate_uploads(meta.artist, meta.title, meta.duration, exclude=set(), loose=True):
+    async for upload in candidate_uploads(
+        artist, title, meta.duration, exclude=set(), loose=True, only="yt" if name else None
+    ):
         if taken is not None and upload.key in taken:
             continue
         if tried == MAX_ALTERNATIVES * 2:
@@ -315,7 +333,7 @@ async def download_matching(meta: TrackMeta, workdir: Path, taken: set[str] | No
             download = await try_download(upload.key, workdir, meta)
         except Unavailable:
             continue
-        log.info("Matched %s - %s to %s (%s: %s)", meta.artist, meta.title, upload.key, upload.source_name, upload.title)
+        log.info("Matched %s - %s to %s (%s: %s)", artist, title, upload.key, upload.source_name, upload.title)
         return download
     return None
 
@@ -323,20 +341,37 @@ async def download_matching(meta: TrackMeta, workdir: Path, taken: set[str] | No
 async def fetch(key: str, workdir: Path, meta: TrackMeta | None = None) -> Download:
     """Download a track; if that upload is unavailable, download another upload of the same song.
 
-    Catalog tracks (iTunes/Deezer results) have no upload of their own. They are tried in this order:
-    an upload the search already linked to the track, then a strict catalog search on YouTube/SoundCloud,
-    then (D2) ``NoAudioMatch`` carrying a list of direct uploads, with nothing downloaded automatically.
+    Catalog tracks (iTunes/Deezer results) have no upload of their own. They are tried in this order (D5):
+    a YouTube search under the track's original name (if it has one), an upload the search already linked
+    to the track, a strict catalog search (English name) on YouTube/SoundCloud, then (D2) ``NoAudioMatch``
+    carrying a list of direct uploads, with nothing downloaded automatically. Tags are always the catalog's.
     """
     if is_catalog_key(key):
         tags = await asyncio.to_thread(catalog_meta, key)
         if tags is None:
             raise TrackError("I couldn't look this track up any more — search for it again.")
         tried: set[str] = set()
+        original = await asyncio.to_thread(names.original_name, key, tags)
+        if original:
+            name = (original.artist, original.title)
+            try:
+                download = await download_matching(tags, workdir, taken=tried, name=name)
+            except TrackError as exc:
+                log.info("Original-name upload for %s can't be sent: %s", key, exc)
+            else:
+                if download:
+                    log.info("Downloaded %s by its original name %s - %s", key, original.artist, original.title)
+                    return download
         for up in search_pipeline.linked_uploads(key)[:MAX_ALTERNATIVES]:
+            if up.key in tried:
+                continue
             tried.add(up.key)
             try:
                 download = await try_download(up.key, workdir, tags)
             except Unavailable:
+                continue
+            except TrackError as exc:
+                log.info("Linked upload %s for %s can't be sent: %s", up.key, key, exc)
                 continue
             log.info("Downloaded linked upload %s for %s", up.key, key)
             return download
@@ -931,9 +966,11 @@ async def deliver_to_chat(
     status=None,
     audio_markup: InlineKeyboardMarkup | None = None,
 ) -> bool:
-    """Send the track to the chat; returns whether it was delivered.
+    """Send the track to the chat; returns whether the user got an answer to act on.
 
-    ``status`` reuses an existing progress message; ``audio_markup`` goes under the delivered audio.
+    That is true when the audio was sent, or when the list of uploads replaced the status message.
+    ``status`` reuses an existing progress message; ``audio_markup`` goes under the delivered audio
+    (or, when no upload matches, its rows are kept under the list of uploads).
     """
     if status is None:
         status = await context.bot.send_message(
@@ -954,14 +991,15 @@ async def deliver_to_chat(
         else:
             await context.bot.send_audio(chat_id, file_id, reply_markup=audio_markup)
     except NoAudioMatch as exc:
+        rows = [[InlineKeyboardButton(track_label(u), callback_data=f"dl:{u.key}")] for u in exc.uploads]
+        if audio_markup:
+            rows.extend(audio_markup.inline_keyboard)
         await status.edit_text(
             f"🤔 I couldn't match <b>{html.escape(label)}</b> to an upload for sure. Is it one of these? Tap one to download it:",
             parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton(track_label(u), callback_data=f"dl:{u.key}")] for u in exc.uploads]
-            ),
+            reply_markup=InlineKeyboardMarkup(rows),
         )
-        return False
+        return True
     except TrackError as exc:
         await status.edit_text(f"❌ {exc}")
         return False
@@ -1274,13 +1312,16 @@ async def handle_chosen_inline(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
     except NoAudioMatch as exc:
-        await context.bot.edit_message_text(
-            "❌ I couldn't match this track to an upload for sure. Tap below to see the uploads I found.",
-            inline_message_id=inline_message_id,
-            reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("🔎 Show uploads", switch_inline_query_current_chat=exc.query)]]
-            ),
-        )
+        try:
+            await context.bot.edit_message_text(
+                "❌ I couldn't match this track to an upload for sure. Tap below to see the uploads I found.",
+                inline_message_id=inline_message_id,
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("🔎 Show uploads", switch_inline_query_current_chat=exc.query[:256])]]
+                ),
+            )
+        except TelegramError:
+            log.warning("Couldn't show the uploads button for %s", key, exc_info=True)
         return
     except TrackError as exc:
         await context.bot.edit_message_text(f"❌ {exc}", inline_message_id=inline_message_id)

@@ -63,10 +63,15 @@ docker compose logs -f      # live logs
 
 After downloading, the bot works out the artist and title from the video,
 removing noise like "(Official Video)" or "[Lyrics]", and looks the song up in
-**iTunes**, then **Deezer**, then **MusicBrainz**. The first confident match
-(same title, a shared artist name, length within 10 s) provides the title,
+**Genius**, then **iTunes**, **Deezer**, **Last.fm** and **MusicBrainz**, in that
+order. Genius and Last.fm need their optional keys (`GENIUS_ACCESS_TOKEN`,
+`LASTFM_API_KEY`) and are skipped without them. The first confident match
+(same title, a shared artist name, and a length within 10 s when the provider knows the length) provides the title,
 artist, album, album artist, year, genre, track number and a square cover of up
-to 1000 px. These are written into the MP3 with mutagen.
+to 1000 px. These are written into the MP3 with mutagen. Genius's fields win;
+whatever Genius lacks is filled in from the next matching provider. The Genius
+artist is the credit's own-script name (e.g. 米津玄師). Tracks picked from iTunes
+or Deezer search results or from an album keep their iTunes/Deezer tags.
 
 **Japanese (and mixed-script) titles:** uploads like `YOASOBI「群青」Official
 Music Video` are understood: the title is taken from inside 「」. Titles are
@@ -114,12 +119,18 @@ Version words such as `remix`, `live` and `cover` stay in the search, and
 asking for one counts as a request for that version. Cyrillic and Latin
 spellings match, so `Пекарня` and `Pekarnya` are treated as the same word.
 
-When you pick a catalog track, the bot first tries the uploads it already matched
-to that song during the search, then searches by the catalog's artist and title.
-If neither works, it searches YouTube and SoundCloud with your query and shows
-those uploads as a list, best first. It downloads nothing until you tap one.
-In inline mode, the bot shows an error with a "Show uploads" button instead.
-The file is tagged with the catalog's data: album, track number, year, genre and cover.
+When you pick a catalog track, the bot first looks up the track's original name:
+the artist and title in the song's own language and script. It asks iTunes's
+Japanese store and, if `GENIUS_ACCESS_TOKEN` is set, Genius. It then searches
+YouTube with that name, so `Gunjou` is searched as `群青`. Next, it tries the
+uploads it already matched to that song during the search, then searches by the
+catalog's artist and title. If none of these work, it searches YouTube and
+SoundCloud with your query and shows those uploads as a list, best first. It
+downloads nothing until you tap one. In inline mode, the bot shows an error with
+a "Show uploads" button instead. The file is tagged with the catalog's data:
+album, track number, year, genre and cover. The original-name lookup adds well
+under a second to a catalog pick's first download. It is skipped when the catalog
+title is already in its own script. Album downloads are unchanged.
 
 If a service fails or is late, the others' results are still shown. Only when
 every service fails does the reply say "😕 Nothing found … — the music services
