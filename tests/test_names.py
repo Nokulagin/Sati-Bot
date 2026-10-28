@@ -32,6 +32,8 @@ def test_native_part(text, expected):
         ("사랑", True),
         ("Café Del Mar", False),
         ("5opka", False),
+        ("\uff2c\uff45\uff4d\uff4f\uff4e", False),  # fullwidth "Lemon"
+        ("\uff78\uff9e\uff9d\uff7c\uff9e\uff6e\uff73", True),  # half-width katakana
         ("123 !?", False),
         ("", False),
     ],

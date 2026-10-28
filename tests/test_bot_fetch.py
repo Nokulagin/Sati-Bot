@@ -41,6 +41,7 @@ class Fakes:
         self.matching_by_name: dict[tuple[str, str] | None, object] = {}
         self.original: names.OriginalName | None = None
         self.direct_result: list[Track] = []
+        self.matching_raises: set[tuple[str, str] | None] = set()
 
 
 @pytest.fixture
@@ -60,6 +61,8 @@ def fakes(monkeypatch: pytest.MonkeyPatch, bot: ModuleType) -> Fakes:
         f.matching_calls += 1
         f.matching_names.append(name)
         f.matching_metas.append(meta)
+        if name in f.matching_raises:
+            raise bot.TrackError("live stream")
         return f.matching_by_name[name] if name in f.matching_by_name else f.matching_result
 
     def fake_direct_uploads(query, count, exclude=frozenset()):
@@ -230,3 +233,26 @@ def test_original_name_never_reaches_tags(monkeypatch, bot, fakes) -> None:
     assert _fetch(bot) is SENTINEL
     assert fakes.matching_names == [ORIGINAL_NAME, None]
     assert [(m.artist, m.title) for m in fakes.matching_metas] == [("5opka", "Pekarnya")] * 2
+
+
+def test_original_name_track_error_moves_on_s10r1(monkeypatch, bot, fakes) -> None:
+    u1 = _track("yt", "u1")
+    monkeypatch.setattr(search, "linked_uploads", lambda key: [u1])
+    fakes.original = ORIGINAL
+    fakes.matching_raises.add(ORIGINAL_NAME)
+
+    assert _fetch(bot) is SENTINEL
+    assert fakes.try_calls == [u1.key]
+    assert fakes.matching_names == [ORIGINAL_NAME]
+
+
+def test_original_name_track_error_reaches_d2(monkeypatch, bot, fakes) -> None:
+    fakes.original = ORIGINAL
+    fakes.matching_raises.add(ORIGINAL_NAME)
+    fakes.matching_by_name[None] = None
+    fakes.direct_result = [_track("yt", "u2")]
+
+    with pytest.raises(bot.NoAudioMatch):
+        _fetch(bot)
+
+    assert fakes.matching_names == [ORIGINAL_NAME, None]
