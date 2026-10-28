@@ -1,8 +1,14 @@
 """A track's name in its own language and script (群青, not Gunjou), for finding its audio on YouTube. Everything here is blocking; the bot calls it from worker threads."""
 
+import concurrent.futures
 import logging
+import threading
 import unicodedata
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+
+import httpx
 
 from metadata import (
     ALT_SPLIT,
@@ -10,6 +16,7 @@ from metadata import (
     NOT_A_TITLE,
     VERSION_WORDS,
     TrackMeta,
+    _normalize,
     _title_score,
     artists_overlap,
     genius_search,
@@ -21,6 +28,9 @@ from metadata import (
 log = logging.getLogger("music-bot.names")
 
 JP_STOREFRONT = {"country": "jp", "lang": "ja_jp"}
+
+NAME_DEADLINE = 4.0  # seconds both lookups together may take; read at call time
+_NAMES_MAX = 5000
 
 
 @dataclass(frozen=True)
@@ -95,3 +105,67 @@ def genius_original(meta: TrackMeta) -> OriginalName | None:
         t, a = native_part(song["title"]), native_part(primary)
         return OriginalName(a or meta.artist, t or meta.title, "Genius") if (t or a) else None
     return None
+
+
+# Never used as a context manager: that would wait for late futures.
+_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="names")
+
+_names: OrderedDict[str, OriginalName | None] = OrderedDict()  # key -> answer; None means "no original name"
+_lock = threading.Lock()  # guards _names only; never held across a lookup
+
+
+def _failure_detail(exc: Exception) -> str:
+    """The exception's type (and HTTP status), never its text: the message or URL may carry a token."""
+    detail = type(exc).__name__
+    if isinstance(exc, httpx.HTTPStatusError):
+        detail += f" {exc.response.status_code}"
+    return detail
+
+
+def original_name(key: str, meta: TrackMeta) -> OriginalName | None:
+    """The track's name in its own script, if it differs from the catalog's; None otherwise. Never raises.
+
+    iTunes and Genius are asked at once under NAME_DEADLINE. iTunes's answer wins (same track by id), then Genius's;
+    an answer equal to the catalog name (compared with _normalize, not _fold: "Хочешь" and "Hochesh" are different
+    YouTube searches) is skipped. If iTunes's answer equals the catalog name but Genius's differs, Genius's is used.
+    The result, None included, is cached unless a lookup failed or was late. Skipped when the title is already native.
+    """
+    if is_native(meta.title):
+        return None
+    with _lock:
+        if key in _names:
+            _names.move_to_end(key)
+            return _names[key]
+
+    futures = {
+        "iTunes": _pool.submit(itunes_original, key, meta),
+        "Genius": _pool.submit(genius_original, meta),
+    }
+    _, not_done = concurrent.futures.wait(futures.values(), timeout=NAME_DEADLINE)
+
+    failed = False
+    answers: list[OriginalName | None] = []
+    for name, future in futures.items():
+        if future in not_done:
+            log.info("original-name lookup late for %s: %s", key, name)
+            future.cancel()  # best effort: a running call cannot be cancelled
+            failed = True
+            continue
+        try:
+            answers.append(future.result())
+        except Exception as exc:
+            failed = True
+            log.warning("%s original-name lookup failed for %s: %s", name, key, _failure_detail(exc))
+
+    catalog_name = _normalize(f"{meta.artist} {meta.title}")
+    found = next((a for a in answers if a and _normalize(f"{a.artist} {a.title}") != catalog_name), None)
+
+    if not failed:
+        with _lock:
+            _names[key] = found
+            _names.move_to_end(key)
+            while len(_names) > _NAMES_MAX:
+                _names.popitem(last=False)
+    if found:
+        log.info("Original name for %s: %s - %s (from %s)", key, found.artist, found.title, found.source)
+    return found
