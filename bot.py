@@ -65,6 +65,7 @@ from sources import (
     resolve,
 )
 
+import names
 import search as search_pipeline
 
 load_dotenv()
@@ -260,13 +261,23 @@ async def try_download(key: str, workdir: Path, meta: TrackMeta | None = None) -
 
 
 async def candidate_uploads(
-    artist: str, title: str, duration: int | None, exclude: set[str], first_avoid: str | None = None, loose: bool = False
+    artist: str,
+    title: str,
+    duration: int | None,
+    exclude: set[str],
+    first_avoid: str | None = None,
+    loose: bool = False,
+    only: str | None = None,
 ):
     """Yield matching uploads of a song, source by source (searching lazily).
 
     Sources go in priority order; ``first_avoid`` (the source that just failed) is moved to the end.
+    With ``only`` (a source key such as "yt"), just that source is searched.
     """
-    order = [s for s in SOURCES.values() if s.key != first_avoid] + [s for s in SOURCES.values() if s.key == first_avoid]
+    if only is not None:
+        order = [SOURCES[only]]
+    else:
+        order = [s for s in SOURCES.values() if s.key != first_avoid] + [s for s in SOURCES.values() if s.key == first_avoid]
     for source in order:
         for track in await asyncio.to_thread(find_uploads, artist, title, duration, exclude, [source], 6, loose):
             yield track
@@ -296,14 +307,21 @@ async def describe(key: str) -> tuple[str, str, int | None] | None:
     return (artist, title, duration) if artist and title else None
 
 
-async def download_matching(meta: TrackMeta, workdir: Path, taken: set[str] | None = None) -> Download | None:
+async def download_matching(
+    meta: TrackMeta, workdir: Path, taken: set[str] | None = None, name: tuple[str, str] | None = None
+) -> Download | None:
     """Find an upload of a catalog track (YouTube, then SoundCloud) and download it, tagged with ``meta``.
 
     ``taken`` holds uploads already used (for other tracks of the same album) and is updated.
+    With ``name`` (artist, title in the song's own language, D5), only YouTube is searched, under that name;
+    the tags still come from ``meta`` (D4).
     """
     tried = 0
+    artist, title = name or (meta.artist, meta.title)
     # Loose: same artist + same length also counts, for tracks listed under a translated title.
-    async for upload in candidate_uploads(meta.artist, meta.title, meta.duration, exclude=set(), loose=True):
+    async for upload in candidate_uploads(
+        artist, title, meta.duration, exclude=set(), loose=True, only="yt" if name else None
+    ):
         if taken is not None and upload.key in taken:
             continue
         if tried == MAX_ALTERNATIVES * 2:
@@ -315,7 +333,7 @@ async def download_matching(meta: TrackMeta, workdir: Path, taken: set[str] | No
             download = await try_download(upload.key, workdir, meta)
         except Unavailable:
             continue
-        log.info("Matched %s - %s to %s (%s: %s)", meta.artist, meta.title, upload.key, upload.source_name, upload.title)
+        log.info("Matched %s - %s to %s (%s: %s)", artist, title, upload.key, upload.source_name, upload.title)
         return download
     return None
 
@@ -323,16 +341,25 @@ async def download_matching(meta: TrackMeta, workdir: Path, taken: set[str] | No
 async def fetch(key: str, workdir: Path, meta: TrackMeta | None = None) -> Download:
     """Download a track; if that upload is unavailable, download another upload of the same song.
 
-    Catalog tracks (iTunes/Deezer results) have no upload of their own. They are tried in this order:
-    an upload the search already linked to the track, then a strict catalog search on YouTube/SoundCloud,
-    then (D2) ``NoAudioMatch`` carrying a list of direct uploads, with nothing downloaded automatically.
+    Catalog tracks (iTunes/Deezer results) have no upload of their own. They are tried in this order (D5):
+    a YouTube search under the track's original name (if it has one), an upload the search already linked
+    to the track, a strict catalog search (English name) on YouTube/SoundCloud, then (D2) ``NoAudioMatch``
+    carrying a list of direct uploads, with nothing downloaded automatically. Tags are always the catalog's.
     """
     if is_catalog_key(key):
         tags = await asyncio.to_thread(catalog_meta, key)
         if tags is None:
             raise TrackError("I couldn't look this track up any more — search for it again.")
         tried: set[str] = set()
+        original = await asyncio.to_thread(names.original_name, key, tags)
+        if original:
+            name = (original.artist, original.title)
+            if download := await download_matching(tags, workdir, taken=tried, name=name):
+                log.info("Downloaded %s by its original name %s - %s", key, original.artist, original.title)
+                return download
         for up in search_pipeline.linked_uploads(key)[:MAX_ALTERNATIVES]:
+            if up.key in tried:
+                continue
             tried.add(up.key)
             try:
                 download = await try_download(up.key, workdir, tags)

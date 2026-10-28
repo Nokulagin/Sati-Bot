@@ -1,4 +1,4 @@
-"""bot.fetch for catalog keys: linked upload first, then catalog search, then NoAudioMatch (D2: never auto-download)."""
+"""bot.fetch for catalog keys: original-name search (D5), linked upload, catalog search, then NoAudioMatch (D2: never auto-download)."""
 
 import asyncio
 import importlib
@@ -7,6 +7,7 @@ from types import ModuleType
 
 import pytest
 
+import names
 import search
 from metadata import TrackMeta
 from search import parse_query
@@ -35,6 +36,10 @@ class Fakes:
         self.unavailable: set[str] = set()
         self.too_long: set[str] = set()
         self.matching_result = None
+        self.matching_names: list[tuple[str, str] | None] = []
+        self.matching_metas: list[TrackMeta] = []
+        self.matching_by_name: dict[tuple[str, str] | None, object] = {}
+        self.original: names.OriginalName | None = None
         self.direct_result: list[Track] = []
 
 
@@ -51,9 +56,11 @@ def fakes(monkeypatch: pytest.MonkeyPatch, bot: ModuleType) -> Fakes:
             raise bot.TrackError("too long")
         return SENTINEL
 
-    async def fake_download_matching(meta, workdir, taken=None):
+    async def fake_download_matching(meta, workdir, taken=None, name=None):
         f.matching_calls += 1
-        return f.matching_result
+        f.matching_names.append(name)
+        f.matching_metas.append(meta)
+        return f.matching_by_name[name] if name in f.matching_by_name else f.matching_result
 
     def fake_direct_uploads(query, count, exclude=frozenset()):
         f.direct_calls.append((query, count, set(exclude)))
@@ -61,6 +68,7 @@ def fakes(monkeypatch: pytest.MonkeyPatch, bot: ModuleType) -> Fakes:
 
     monkeypatch.setattr(bot, "try_download", fake_try_download)
     monkeypatch.setattr(bot, "download_matching", fake_download_matching)
+    monkeypatch.setattr(names, "original_name", lambda key, meta: f.original)
     monkeypatch.setattr(search, "linked_uploads", lambda key: [])
     monkeypatch.setattr(search, "origin_query", lambda key: parse_query("pekarnya"))
     monkeypatch.setattr(search, "direct_uploads", fake_direct_uploads)
@@ -157,3 +165,68 @@ def test_nothing_found_is_plain_track_error(bot, fakes, result) -> None:
 
     assert not isinstance(exc_info.value, bot.NoAudioMatch)
     assert "couldn't find this track" in str(exc_info.value)
+
+
+ORIGINAL = names.OriginalName("YOASOBI", "群青", "iTunes JP")
+ORIGINAL_NAME = ("YOASOBI", "群青")
+
+
+def test_original_name_searched_before_linked_uploads_d5(monkeypatch, bot, fakes) -> None:
+    u1 = _track("yt", "u1")
+    monkeypatch.setattr(search, "linked_uploads", lambda key: [u1])
+    fakes.original = ORIGINAL
+    fakes.matching_by_name[ORIGINAL_NAME] = SENTINEL
+
+    assert _fetch(bot) is SENTINEL
+    assert fakes.try_calls == []
+    assert fakes.matching_names == [ORIGINAL_NAME]
+
+
+def test_no_original_name_keeps_m2_order_ac7(monkeypatch, bot, fakes) -> None:
+    u1 = _track("yt", "u1")
+    monkeypatch.setattr(search, "linked_uploads", lambda key: [u1])
+
+    assert _fetch(bot) is SENTINEL
+    assert fakes.try_calls == [u1.key]
+    assert fakes.matching_calls == 0
+
+
+def test_original_name_miss_falls_back_to_linked_then_english_d5(monkeypatch, bot, fakes) -> None:
+    u1 = _track("yt", "u1")
+    monkeypatch.setattr(search, "linked_uploads", lambda key: [u1])
+    fakes.original = ORIGINAL
+    fakes.unavailable.add(u1.key)
+    fakes.matching_by_name[ORIGINAL_NAME] = None
+    fakes.matching_result = SENTINEL
+
+    assert _fetch(bot) is SENTINEL
+    assert fakes.matching_names == [ORIGINAL_NAME, None]
+    assert fakes.try_calls == [u1.key]
+
+
+def test_linked_upload_already_taken_by_name_search_not_retried(monkeypatch, bot, fakes) -> None:
+    u1, u2 = _track("yt", "u1"), _track("yt", "u2")
+    monkeypatch.setattr(search, "linked_uploads", lambda key: [u1, u2])
+    fakes.original = ORIGINAL
+    fakes.matching_by_name[ORIGINAL_NAME] = None
+    original_matching = bot.download_matching
+
+    async def matching_taking_u1(meta, workdir, taken=None, name=None):
+        if name:
+            taken.add(u1.key)  # the name search already used this upload
+        return await original_matching(meta, workdir, taken, name)
+
+    monkeypatch.setattr(bot, "download_matching", matching_taking_u1)
+
+    assert _fetch(bot) is SENTINEL
+    assert fakes.try_calls == [u2.key]
+
+
+def test_original_name_never_reaches_tags(monkeypatch, bot, fakes) -> None:
+    fakes.original = ORIGINAL
+    fakes.matching_by_name[ORIGINAL_NAME] = None
+    fakes.matching_result = SENTINEL
+
+    assert _fetch(bot) is SENTINEL
+    assert fakes.matching_names == [ORIGINAL_NAME, None]
+    assert [(m.artist, m.title) for m in fakes.matching_metas] == [("5opka", "Pekarnya")] * 2

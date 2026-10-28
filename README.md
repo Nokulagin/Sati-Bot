@@ -114,12 +114,18 @@ Version words such as `remix`, `live` and `cover` stay in the search, and
 asking for one counts as a request for that version. Cyrillic and Latin
 spellings match, so `Пекарня` and `Pekarnya` are treated as the same word.
 
-When you pick a catalog track, the bot first tries the uploads it already matched
-to that song during the search, then searches by the catalog's artist and title.
-If neither works, it searches YouTube and SoundCloud with your query and shows
-those uploads as a list, best first. It downloads nothing until you tap one.
-In inline mode, the bot shows an error with a "Show uploads" button instead.
-The file is tagged with the catalog's data: album, track number, year, genre and cover.
+When you pick a catalog track, the bot first looks up the track's original name:
+the artist and title in the song's own language and script. It asks iTunes's
+Japanese store and, if `GENIUS_ACCESS_TOKEN` is set, Genius. It then searches
+YouTube with that name, so `Gunjou` is searched as `群青`. Next, it tries the
+uploads it already matched to that song during the search, then searches by the
+catalog's artist and title. If none of these work, it searches YouTube and
+SoundCloud with your query and shows those uploads as a list, best first. It
+downloads nothing until you tap one. In inline mode, the bot shows an error with
+a "Show uploads" button instead. The file is tagged with the catalog's data:
+album, track number, year, genre and cover. The original-name lookup adds well
+under a second to a catalog pick's first download. It is skipped when the catalog
+title is already in its own script. Album downloads are unchanged.
 
 If a service fails or is late, the others' results are still shown. Only when
 every service fails does the reply say "😕 Nothing found … — the music services
