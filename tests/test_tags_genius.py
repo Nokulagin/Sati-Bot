@@ -26,9 +26,22 @@ def status_error(url: str, status: int = 500) -> httpx.HTTPStatusError:
     return httpx.HTTPStatusError("error", request=request, response=httpx.Response(status, request=request))
 
 
+# D4: a Genius match has gaps, so the next providers are asked to fill them; by default they find nothing.
+FILLER_ROUTES = {
+    "itunes.apple.com/search": {"results": []},
+    "api.deezer.com/search": {"data": []},
+    "musicbrainz.org/ws/2/recording": {"recordings": []},
+}
+
+
 def install(monkeypatch, routes):
-    """Patch metadata.http.get; routes maps a URL substring to a body, or an exception to raise. Returns the calls."""
+    """Patch metadata.http.get; routes maps a URL substring to a body, or an exception to raise. Returns the calls.
+
+    Providers not listed in routes answer with an empty "no match" body.
+    """
     calls = []
+    routes = {**routes, **{part: body for part, body in FILLER_ROUTES.items() if part not in routes}}
+    monkeypatch.setattr(metadata.time, "sleep", lambda _seconds: None)  # MusicBrainz rate limit
 
     def fake(url, params=None, headers=None, timeout=None):
         calls.append((url, params, headers))
@@ -107,8 +120,10 @@ def test_genius_first_with_token(monkeypatch):
     assert meta.year == "2018"
     assert meta.album == "Lemon"
     assert meta.album_artist == "米津玄師"
-    assert [url for url, _, _ in calls] == ["https://api.genius.com/search", "https://api.genius.com/songs/1"]
-    assert not any("itunes" in url for url, _, _ in calls)
+    assert [url for url, _, _ in calls[:2]] == ["https://api.genius.com/search", "https://api.genius.com/songs/1"]
+    # iTunes is asked only as a filler for Genius's gaps, with Genius's names.
+    itunes = [params for url, params, _ in calls if "itunes" in url]
+    assert itunes == [{"term": "米津玄師 Lemon", "entity": "song", "limit": 10}]
 
 
 def test_genius_english_credit_matches_native_artist(monkeypatch):
