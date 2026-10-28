@@ -1,7 +1,7 @@
 """Look up proper tags (artist, album, cover…) for a downloaded track and write them to the MP3.
 
 Providers are tried in order (Genius, only with its token → iTunes → Deezer → MusicBrainz); the first confident
-match wins. Without a match the file gets cleaned-up YouTube info instead.
+match wins. Fields a Genius match lacks are filled from the next provider that matches. Without a match the file gets cleaned-up YouTube info instead.
 To add a provider, subclass ``Provider`` and add it to ``PROVIDERS``.
 
 Everything here is blocking; the bot calls ``enrich`` from a worker thread.
@@ -42,6 +42,7 @@ class TrackMeta:
     provider: str = "YouTube"
     disc_number: int | None = None
     duration: int | None = None  # seconds; set for album tracks from the catalog
+    filled_from: str | None = None  # provider that filled Genius's gaps (find_metadata only)
 
 
 @dataclass
@@ -559,16 +560,43 @@ class MusicBrainz(Provider):
 PROVIDERS: list[Provider] = [Genius(), ITunes(), Deezer(), MusicBrainz()]
 
 
+FILL_FIELDS = ("album", "album_artist", "year", "genre", "track_number", "disc_number", "cover_url", "duration")
+
+
+def _try_lookup(provider: Provider, artist: str, title: str, duration: int | None) -> TrackMeta | None:
+    """Call one provider; a network or parsing failure is logged and counts as no match."""
+    try:
+        return provider.lookup(artist, title, duration)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        log.warning("%s lookup failed for %r - %r: %s", provider.name, artist, title, exc)
+        return None
+
+
 def find_metadata(artist: str, title: str, duration: int | None) -> TrackMeta | None:
-    for provider in PROVIDERS:
+    base = None
+    rest: list[Provider] = []
+    for index, provider in enumerate(PROVIDERS):
         if not provider.enabled():
             continue
-        try:
-            if meta := provider.lookup(artist, title, duration):
-                return meta
-        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-            log.warning("%s lookup failed for %r - %r: %s", provider.name, artist, title, exc)
-    return None
+        if base := _try_lookup(provider, artist, title, duration):
+            rest = PROVIDERS[index + 1 :]
+            break
+    if base is None or base.provider != "Genius":
+        return base
+    if all(getattr(base, field) is not None for field in FILL_FIELDS):
+        return base
+
+    # Genius's fields win; the next enabled provider that matches (with Genius's names) fills the gaps.
+    for provider in rest:
+        if not provider.enabled():
+            continue
+        if filler := _try_lookup(provider, base.artist, base.title, duration):
+            for field in FILL_FIELDS:
+                if getattr(base, field) is None:
+                    setattr(base, field, getattr(filler, field))
+            base.filled_from = filler.provider
+            break
+    return base
 
 
 # --------------------------------------------------------------------------- #
@@ -640,7 +668,8 @@ def enrich(
             meta = TrackMeta(title=title or info.get("title") or "Unknown title", artist=artist)
 
     meta.title = english_title(meta.title)
-    log.info("Tags for %s from %s: %s - %s (%s)", info.get("id"), meta.provider, meta.artist, meta.title, meta.album)
+    gaps = f" (gaps from {meta.filled_from})" if meta.filled_from else ""
+    log.info("Tags for %s from %s%s: %s - %s (%s)", info.get("id"), meta.provider, gaps, meta.artist, meta.title, meta.album)
 
     source_image = None
     if meta.cover_url and _download(meta.cover_url, workdir / "cover_src"):
