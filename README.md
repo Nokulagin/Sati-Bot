@@ -166,10 +166,12 @@ a download source.
 
 ## Albums
 
-Album search and track lists come from the iTunes catalog (clean titles,
-disc/track numbers, cover). The audio for each track is matched on YouTube,
-then SoundCloud. Every track is tagged with the album's data, so the files sort
-correctly in any player. Tracks that can't be found are listed at the end.
+Album search and track lists come from iTunes and Deezer (clean titles,
+disc/track numbers, cover). Deezer is also searched by artist and album, so new
+releases are found. Each album's tracks are tagged with its own catalog's data.
+The audio for each track is matched on YouTube, then SoundCloud. Every track is
+tagged with the album's data, so the files sort correctly in any player. Tracks
+that can't be found are listed at the end.
 
 For pasted playlists/sets, each track is tagged by the normal lookup. The
 tracks are sorted by track number only when all of them came out tagged with
