@@ -50,7 +50,7 @@ from telegram.ext import (
     filters,
 )
 
-from albums import Album, album_tracks, find_uploads, search_albums
+from albums import Album, album_cache_prefix, album_tracks, find_uploads, search_albums
 from catalog import catalog_meta, is_catalog_key
 from metadata import TrackMeta, enrich, guess_artist_title
 from search import SearchFailed, parse_query, pick_confident
@@ -674,7 +674,7 @@ def catalog_album_items(album: Album, metas: list[TrackMeta]) -> list[AlbumItem]
             position=i,
             meta=m,
             # Keyed by album position, so the whole album re-sends from cache next time.
-            cache_key=f"itunes:{album.id}:{m.disc_number or 1}-{m.track_number or i}",
+            cache_key=f"{album_cache_prefix(album.id)}:{m.disc_number or 1}-{m.track_number or i}",
         )
         for i, m in enumerate(metas)
     ]
