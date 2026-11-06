@@ -15,6 +15,8 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
+import httpx
+
 import search
 from metadata import TrackMeta, _fold, artists_overlap, guess_artist_title, http, match_score, same_version
 from sources import SOURCES, Source, Track, remember
@@ -175,6 +177,8 @@ def search_albums(query: str, count: int) -> list[Album]:
 
 def album_tracks(album_id: str) -> tuple[Album, list[TrackMeta]]:
     """The album and its tracks, sorted by disc and track number."""
+    if album_id.startswith("dz:"):
+        return _deezer_album_tracks(album_id.removeprefix("dz:"))
     resp = http.get("https://itunes.apple.com/lookup", params={"id": album_id, "entity": "song"})
     resp.raise_for_status()
     results = resp.json().get("results", [])
@@ -209,6 +213,60 @@ def album_tracks(album_id: str) -> tuple[Album, list[TrackMeta]]:
     ]
     tracks.sort(key=lambda t: (t.disc_number or 1, t.track_number or 0))
     return album, tracks
+
+
+def _deezer_get(url: str, deezer_id: str, params: dict | None = None) -> dict:
+    try:
+        resp = http.get(url, params=params)
+        resp.raise_for_status()
+        body = resp.json()
+    except httpx.HTTPError as exc:
+        raise LookupError(f"album dz:{deezer_id} not found") from exc
+    if "error" in body:  # Deezer answers errors with status 200
+        raise LookupError(f"album dz:{deezer_id} not found")
+    return body
+
+
+def _deezer_album_tracks(deezer_id: str) -> tuple[Album, list[TrackMeta]]:
+    """Deezer album and its tracks. /album embeds at most 25 tracks without positions, so use /tracks."""
+    info = _deezer_get(f"https://api.deezer.com/album/{deezer_id}", deezer_id)
+    body = _deezer_get(f"https://api.deezer.com/album/{deezer_id}/tracks", deezer_id, {"limit": 100})
+    data = body.get("data", [])
+    album = Album(
+        id=f"dz:{deezer_id}",
+        title=info["title"],
+        artist=info["artist"]["name"],
+        year=info.get("release_date", "")[:4] or None,
+        track_count=info.get("nb_tracks") or len(data),
+        cover_url=info.get("cover_xl"),
+        provider="Deezer",
+    )
+    genre = next((g["name"] for g in (info.get("genres") or {}).get("data", []) if g.get("name")), None)
+    tracks = [
+        TrackMeta(
+            title=t.get("title", ""),
+            artist=(t.get("artist") or {}).get("name") or album.artist,
+            album=album.title,
+            album_artist=album.artist,
+            year=album.year,
+            genre=genre,
+            track_number=t.get("track_position"),
+            disc_number=t.get("disk_number"),
+            cover_url=album.cover_url,
+            provider="Deezer",
+            duration=t.get("duration"),
+        )
+        for t in data
+    ]
+    tracks.sort(key=lambda t: (t.disc_number or 1, t.track_number or 0))
+    return album, tracks
+
+
+def album_cache_prefix(album_id: str) -> str:
+    """File-id cache key prefix of an album; iTunes keeps its original ``itunes:`` form."""
+    if album_id.startswith("dz:"):
+        return f"deezer:{album_id.removeprefix('dz:')}"
+    return f"itunes:{album_id}"
 
 
 def find_uploads(

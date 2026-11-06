@@ -63,9 +63,12 @@ def deezer_answer(q: str):
 class Net:
     """Fake metadata.http.get answering by URL and params; counts requests."""
 
-    def __init__(self, itunes=None, deezer=deezer_answer):
+    def __init__(self, itunes=None, deezer=deezer_answer, dz_album=None, dz_tracks=None, itunes_lookup=None):
         self.itunes = itunes if itunes is not None else {"results": []}
         self.deezer = deezer
+        self.dz_album = dz_album
+        self.dz_tracks = dz_tracks
+        self.itunes_lookup = itunes_lookup
         self.calls: list[tuple[str, dict]] = []
         self._lock = threading.Lock()
 
@@ -74,8 +77,12 @@ class Net:
             self.calls.append((url, params))
         if "itunes.apple.com/search" in url:
             return self._answer(self.itunes)
+        if "itunes.apple.com/lookup" in url:
+            return self._answer(self.itunes_lookup)
         if "api.deezer.com/search/album" in url:
             return self._answer(self.deezer(params["q"]) if callable(self.deezer) else self.deezer)
+        if "api.deezer.com/album/" in url:  # "/tracks" first: it also contains "/album/"
+            return self._answer(self.dz_tracks if url.endswith("/tracks") else self.dz_album)
         raise AssertionError(f"unexpected request {url}")
 
     @staticmethod
@@ -233,3 +240,110 @@ def test_album_search_request_count(monkeypatch):
     albums.search_albums("asteria 7 days to die", 10)
     assert len(net.calls) <= 5
     assert len(net.calls) == 5
+
+
+DZ_INFO = {
+    "id": 1137442541,
+    "title": "7 DAYS TO DIE",
+    "artist": {"name": "Asteria"},
+    "release_date": "2026-11-04",
+    "genres": {"data": [{"name": "Dance"}]},
+    "cover_xl": "https://cdn.example.invalid/1137442541/1000x1000.jpg",
+    "nb_tracks": 3,
+}
+DZ_TRACKS = {
+    "data": [
+        {"title": "Three", "track_position": 1, "disk_number": 2, "duration": 180, "artist": {"name": "Guest"}},
+        {"title": "Two", "track_position": 2, "disk_number": 1, "duration": 200},
+        {"title": "One", "track_position": 1, "disk_number": 1, "duration": 150, "artist": {"name": "Asteria"}},
+    ]
+}
+
+
+def test_deezer_album_tracks_metas(monkeypatch):
+    net = install(monkeypatch, dz_album=DZ_INFO, dz_tracks=DZ_TRACKS)
+    album, metas = albums.album_tracks("dz:1137442541")
+    assert album == Album(
+        id="dz:1137442541",
+        title="7 DAYS TO DIE",
+        artist="Asteria",
+        year="2026",
+        track_count=3,
+        cover_url=DZ_INFO["cover_xl"],
+        provider="Deezer",
+    )
+    assert [m.title for m in metas] == ["One", "Two", "Three"]
+    assert [(m.disc_number, m.track_number) for m in metas] == [(1, 1), (1, 2), (2, 1)]
+    assert [m.duration for m in metas] == [150, 200, 180]
+    assert [m.artist for m in metas] == ["Asteria", "Asteria", "Guest"]  # missing artist falls back to the album's
+    for m in metas:
+        assert m.year == "2026"
+        assert m.genre == "Dance"
+        assert m.provider == "Deezer"
+        assert m.album == "7 DAYS TO DIE"
+        assert m.album_artist == "Asteria"
+        assert m.cover_url == DZ_INFO["cover_xl"]
+    assert [url for url, _ in net.calls] == [
+        "https://api.deezer.com/album/1137442541",
+        "https://api.deezer.com/album/1137442541/tracks",
+    ]
+    assert net.calls[1][1] == {"limit": 100}
+
+
+def test_deezer_album_error_raises_lookup(monkeypatch):
+    error = {"error": {"code": 800}}
+    install(monkeypatch, dz_album=error, dz_tracks=DZ_TRACKS)
+    with pytest.raises(LookupError, match="dz:1137442541"):
+        albums.album_tracks("dz:1137442541")
+    install(monkeypatch, dz_album=DZ_INFO, dz_tracks=error)
+    with pytest.raises(LookupError, match="dz:1137442541"):
+        albums.album_tracks("dz:1137442541")
+    install(monkeypatch, dz_album=DZ_INFO, dz_tracks=httpx.ConnectError("down"))
+    with pytest.raises(LookupError):
+        albums.album_tracks("dz:1137442541")
+
+
+def test_album_tracks_itunes_id_unchanged(monkeypatch):
+    lookup = {
+        "results": [
+            {
+                "wrapperType": "collection",
+                "collectionName": "Album",
+                "artistName": "Artist",
+                "trackCount": 1,
+                "releaseDate": "2024-05-01T07:00:00Z",
+                "artworkUrl100": "https://img.example.invalid/100x100bb.jpg",
+                "primaryGenreName": "Rock",
+            },
+            {"wrapperType": "track", "kind": "song", "trackName": "Song", "artistName": "Artist",
+             "trackNumber": 1, "discNumber": 1, "trackTimeMillis": 123000},
+        ]
+    }
+    net = install(monkeypatch, itunes_lookup=lookup)
+    album, metas = albums.album_tracks("1440857781")
+    assert net.calls == [("https://itunes.apple.com/lookup", {"id": "1440857781", "entity": "song"})]
+    assert album.provider == "iTunes"
+    assert album.id == "1440857781"
+    assert [(m.title, m.provider, m.duration, m.genre) for m in metas] == [("Song", "iTunes", 123, "Rock")]
+
+
+def test_album_cache_prefix():
+    assert albums.album_cache_prefix("dz:1137442541") == "deezer:1137442541"
+    assert albums.album_cache_prefix("1440857781") == "itunes:1440857781"
+
+
+def test_catalog_album_items_cache_keys(monkeypatch, tmp_path):
+    import importlib
+
+    from metadata import TrackMeta
+
+    monkeypatch.chdir(tmp_path)  # bot.py builds its file-id cache in the cwd at import
+    bot = importlib.import_module("bot")
+    dz_album = Album("dz:1137442541", "T", "A", None, 2, None, "Deezer")
+    it_album = Album("123", "T", "A", None, 2, None)
+    metas = [TrackMeta(title="a", artist="A", disc_number=1, track_number=1), TrackMeta(title="b", artist="A")]
+    assert [i.cache_key for i in bot.catalog_album_items(dz_album, metas)] == [
+        "deezer:1137442541:1-1",
+        "deezer:1137442541:1-1",  # no numbers: disc 1, position i=1
+    ]
+    assert [i.cache_key for i in bot.catalog_album_items(it_album, metas)] == ["itunes:123:1-1", "itunes:123:1-1"]
