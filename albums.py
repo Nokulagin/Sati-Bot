@@ -1,17 +1,22 @@
-"""Album catalog (iTunes) and finding downloadable uploads of a known song.
+"""Album catalogs (iTunes and Deezer) and finding downloadable uploads of a known song.
 
-Albums are searched in the iTunes catalog, which has clean titles, track lists
-with disc/track numbers, and covers. The audio for each track is then found on
-the sources (YouTube first, SoundCloud as fallback) with the same matching rules
-used for tags. Re-uploads are fine, as long as title, artist and length match.
+Albums are searched in the iTunes catalog and in Deezer, which is also searched by artist and
+album (its plain search buries new releases). The merged list is ranked by match to the query.
+Track lists come from the album's own catalog: clean titles, disc/track numbers and covers.
+The audio for each track is then found on the sources (YouTube first, SoundCloud as fallback)
+with the same matching rules used for tags. Re-uploads are fine, as long as title, artist and
+length match.
 
 Everything here is blocking; the bot calls it from worker threads.
 """
 
+import concurrent.futures
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
-from metadata import TrackMeta, artists_overlap, guess_artist_title, http, match_score, same_version
+import search
+from metadata import TrackMeta, _fold, artists_overlap, guess_artist_title, http, match_score, same_version
 from sources import SOURCES, Source, Track, remember
 
 log = logging.getLogger("music-bot.albums")
@@ -19,20 +24,26 @@ log = logging.getLogger("music-bot.albums")
 
 @dataclass
 class Album:
-    id: str  # iTunes collectionId
+    id: str  # iTunes collectionId, bare ("1440857781"), or "dz:<Deezer album id>"
     title: str
     artist: str
     year: str | None
     track_count: int
     cover_url: str | None
+    provider: str = "iTunes"  # "iTunes" | "Deezer"
+
+
+ALBUM_DEADLINE = 8.0  # seconds; = search.SEARCH_DEADLINE
+# Never used as a context manager: that would wait for late futures.
+_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="albums")
 
 
 def _cover(url: str | None) -> str | None:
     return url.replace("100x100bb", "1000x1000bb") if url else None
 
 
-def search_albums(query: str, count: int) -> list[Album]:
-    resp = http.get("https://itunes.apple.com/search", params={"term": query, "entity": "album", "limit": count})
+def _itunes_albums(text: str, count: int) -> list[Album]:
+    resp = http.get("https://itunes.apple.com/search", params={"term": text, "entity": "album", "limit": count})
     resp.raise_for_status()
     albums = []
     for r in resp.json().get("results", []):
@@ -51,6 +62,115 @@ def search_albums(query: str, count: int) -> list[Album]:
             )
         )
     return albums
+
+
+def _deezer_albums(q: str, count: int) -> list[Album]:
+    resp = http.get("https://api.deezer.com/search/album", params={"q": q, "limit": count})
+    resp.raise_for_status()
+    body = resp.json()
+    if "error" in body:  # Deezer answers quota errors with status 200
+        raise LookupError(str(body["error"]))
+    return [
+        Album(
+            id=f"dz:{r['id']}",
+            title=r.get("title", ""),
+            artist=(r.get("artist") or {}).get("name", ""),
+            year=None,
+            track_count=r.get("nb_tracks") or 0,
+            cover_url=r.get("cover_xl"),
+            provider="Deezer",
+        )
+        for r in body.get("data", [])
+        if r.get("id") and r.get("record_type") != "single" and (r.get("nb_tracks") or 0) >= 2
+    ]
+
+
+_SPLIT_SEPARATORS = (" - ", " – ", " — ", " | ")
+
+
+def album_splits(text: str) -> list[tuple[str, str]]:
+    """(artist, album) guesses for Deezer's field search."""
+    text = text.replace('"', "")
+    for sep in _SPLIT_SEPARATORS:
+        if sep in text:
+            left, right = (part.strip() for part in text.split(sep, 1))
+            return [pair for pair in [(left, right), (right, left)] if pair[0] and pair[1]]
+    words = text.split()
+    return [(" ".join(words[:k]), " ".join(words[k:])) for k in range(1, min(3, len(words) - 1) + 1)]
+
+
+def deezer_field_query(artist: str, album: str) -> str:
+    return f'artist:"{artist}" album:"{album}"'
+
+
+def plain_title(title: str) -> str:
+    """The title without a trailing " - EP" / " - Single" (iTunes suffixes)."""
+    title = title.strip()
+    for suffix in (" - EP", " - Single"):
+        if title.endswith(suffix):
+            return title[: -len(suffix)].strip()
+    return title
+
+
+def same_album(a: Album, b: Album) -> bool:
+    return a.id == b.id or (
+        _fold(plain_title(a.title)) == _fold(plain_title(b.title)) and artists_overlap(a.artist, b.artist)
+    )
+
+
+def album_score(q: search.Query, album: Album) -> float:
+    return search.score_candidate(q, album.artist, plain_title(album.title), album.title)
+
+
+def merge_albums(q: search.Query, per_call: list[list[Album]], count: int) -> list[Album]:
+    """Concatenate in call order, drop repeats of an earlier album, rank by match to the query. Drops nothing else."""
+    merged: list[Album] = []
+    for album in (a for albums in per_call for a in albums):
+        if not any(same_album(album, kept) for kept in merged):
+            merged.append(album)
+    merged.sort(key=lambda a: -album_score(q, a))  # stable: ties keep call order
+    return merged[:count]
+
+
+def search_albums(query: str, count: int) -> list[Album]:
+    """Albums from iTunes and Deezer (plain and by artist/album), merged and ranked by match to ``query``.
+
+    All calls run concurrently under ALBUM_DEADLINE; a call that raises or is late is skipped.
+    Raises search.SearchFailed only when every call failed.
+    """
+    q = search.parse_query(query)
+    futures = {
+        "iTunes": _pool.submit(_itunes_albums, q.text, count),
+        "Deezer": _pool.submit(_deezer_albums, q.text, count),
+    }
+    split_names = []
+    for artist, album in album_splits(q.text):
+        name = f"Deezer {artist} / {album}"
+        split_names.append(name)
+        futures[name] = _pool.submit(_deezer_albums, deezer_field_query(artist, album), count)
+
+    _, not_done = concurrent.futures.wait(futures.values(), timeout=ALBUM_DEADLINE)
+    late = [name for name, f in futures.items() if f in not_done]
+    if late:
+        log.info("album search for %r: late providers: %s", q.text, ", ".join(late))
+    for f in not_done:
+        f.cancel()  # best effort: a running call cannot be cancelled
+
+    answers: dict[str, list[Album]] = {}
+    for name, future in futures.items():
+        if future in not_done:
+            continue
+        try:
+            answers[name] = future.result()
+        except Exception as exc:
+            log.warning("%s album search failed for %r: %r", name, q.text, exc)
+
+    if not answers:
+        raise search.SearchFailed(f"all album providers failed for {q.text!r}")
+
+    # Merge order: iTunes, the split searches, then the plain Deezer search.
+    order = ["iTunes", *split_names, "Deezer"]
+    return merge_albums(q, [answers[name] for name in order if name in answers], count)
 
 
 def album_tracks(album_id: str) -> tuple[Album, list[TrackMeta]]:
