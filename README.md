@@ -203,6 +203,28 @@ Downloads are served first-in-first-out across all users, `MAX_CONCURRENT_DOWNLO
 An album is queued as all of its tracks at once, so a track requested after an album is
 downloaded after that album's tracks.
 
+## Library upload (admins)
+
+Admins can put music files straight into the Navidrome library (`MUSIC_BASE_DIR`,
+`/var/navidrome/music` by default):
+
+1. `/folder` lists the folders in the library and shows them as buttons. Send a folder name to
+   choose it; a new name creates the folder. The choice is remembered until the next `/folder`.
+2. `/add`, then send the music files (as audio or as files).
+3. `/save` files each one by its own tags:
+   `<folder>/<album artist>/(<year>) <album>/<NN>. <title>.<ext>`.
+   Album artist falls back to artist, then composer, then "Unknown Artist"; a missing album
+   becomes "Unknown Album"; without a year the album folder is just the album name; without a
+   track number the file is just the title. Tracks on disc 2 and later are named `2-03. Title`.
+   If a file is already there, the bot asks whether to overwrite or skip it.
+
+Telegram doesn't let bots download files over 20 MB, so bigger files are refused when sent.
+These commands don't answer non-admins; attempts are logged.
+
+With Docker, the library is mounted into the container at the same path (see `compose.yaml`).
+The container runs as user `bot` (uid 1000), which must be able to write there, for example
+`sudo chown -R 1000 /var/navidrome/music`, or give the group write access.
+
 ## Adding a platform
 
 Platforms live in `sources.py`. To add one, subclass `Source`, give it a short

@@ -40,7 +40,7 @@ def test_touch_adds_user_and_refreshes_name(tmp_path) -> None:
     store.touch(7, "old")
     store.touch(7, "new")
     row = store.get(7)
-    assert row == {"id": 7, "name": "new", "role": "user", "download_track_count": 0, "download_album_count": 0}
+    assert row == {"id": 7, "name": "new", "role": "user", "download_track_count": 0, "download_album_count": 0, "folder": None}
 
 
 def test_set_role_inserts_and_rejects_unknown(tmp_path) -> None:

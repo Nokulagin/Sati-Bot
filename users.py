@@ -1,4 +1,4 @@
-"""Bot users in SQLite: Telegram id, username, role and download counters.
+"""Bot users in SQLite: Telegram id, username, role, download counters and chosen library folder.
 
 Every call comes from the event-loop thread and each statement takes microseconds, so nothing here
 runs in a worker thread.
@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS users (
     name TEXT,
     role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('admin', 'user')),
     download_track_count INTEGER NOT NULL DEFAULT 0,
-    download_album_count INTEGER NOT NULL DEFAULT 0
+    download_album_count INTEGER NOT NULL DEFAULT 0,
+    folder TEXT  -- library folder chosen with /folder
 )
 """
 
@@ -25,6 +26,9 @@ class UserStore:
     def __init__(self, path: Path | str):
         self.db = sqlite3.connect(path, isolation_level=None)  # autocommit
         self.db.execute(_SCHEMA)
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(users)")}
+        if "folder" not in columns:  # databases made before /folder existed
+            self.db.execute("ALTER TABLE users ADD COLUMN folder TEXT")
         for user_id in ADMINS:
             self.db.execute(
                 "INSERT INTO users (id, role) VALUES (?, 'admin') ON CONFLICT(id) DO UPDATE SET role = 'admin'",
@@ -60,6 +64,16 @@ class UserStore:
             "download_track_count = download_track_count + excluded.download_track_count, "
             "download_album_count = download_album_count + excluded.download_album_count",
             (user_id, tracks, albums),
+        )
+
+    def folder(self, user_id: int) -> str | None:
+        row = self.db.execute("SELECT folder FROM users WHERE id = ?", (user_id,)).fetchone()
+        return row[0] if row else None
+
+    def set_folder(self, user_id: int, folder: str) -> None:
+        self.db.execute(
+            "INSERT INTO users (id, folder) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET folder = excluded.folder",
+            (user_id, folder),
         )
 
     def get(self, user_id: int) -> dict | None:

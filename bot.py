@@ -16,9 +16,11 @@ import hashlib
 import html
 import json
 import logging
+import mimetypes
 import os
 import re
 import secrets
+import shutil
 import tempfile
 import time
 from collections import deque
@@ -38,6 +40,8 @@ from telegram import (
     InputMediaAudio,
     InputTextMessageContent,
     LinkPreviewOptions,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
     Update,
 )
 from telegram.constants import ChatAction, ParseMode
@@ -69,6 +73,7 @@ from sources import (
     resolve,
 )
 
+import library
 import names
 import search as search_pipeline
 from users import ROLES, UserStore
@@ -883,6 +888,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     message = update.effective_message
     query = message.text.strip()
 
+    if context.user_data.get("awaiting") == "folder" and users.is_admin(update.effective_user.id):
+        await choose_folder(update, context, query)
+        return
     if url := find_collection(query):
         await run_album_job(context, message.chat_id, playlist_loader(url))
         return
@@ -1435,7 +1443,10 @@ def admin_only(handler):
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         user = update.effective_user
         if user is None or not users.is_admin(user.id):
-            text = update.effective_message.text if update.effective_message else None
+            if callback := getattr(update, "callback_query", None):
+                text = f"button {callback.data}"
+            else:
+                text = update.effective_message.text if update.effective_message else None
             log.warning(
                 "Non-admin %s (@%s) tried admin command: %r",
                 user.id if user else None, user.username if user else None, text,
@@ -1462,6 +1473,266 @@ async def handle_grand(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 # --------------------------------------------------------------------------- #
+# Library upload (admins): /folder, /add, files, /save into MUSIC_BASE_DIR
+# --------------------------------------------------------------------------- #
+
+TELEGRAM_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # getFile refuses bigger files on the cloud Bot API
+AUDIO_EXTENSIONS = {".mp3", ".flac", ".m4a", ".mp4", ".aac", ".ogg", ".oga", ".opus", ".wav", ".wma", ".aiff", ".ape", ".wv"}
+
+
+@dataclass
+class BatchFile:
+    file_id: str
+    name: str
+    size: int
+
+
+@dataclass
+class Conflict:
+    batch: str  # staging folder name, shared by the files of one /save
+    staged: Path
+    target: Path
+    message: object = None  # the "already exists" message, edited once decided
+
+
+@admin_only
+async def handle_folder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/folder: list the library folders; the next text message chooses (or creates) one."""
+    message = update.effective_message
+    base = library.MUSIC_BASE_DIR
+    try:
+        folders = await asyncio.to_thread(library.list_folders, base)
+    except OSError as exc:
+        await message.reply_text(f"❌ Can't read the library folder {base}: {exc}")
+        return
+    context.user_data["awaiting"] = "folder"
+    current = users.folder(update.effective_user.id)
+    lines = [f"📁 Current folder: <b>{html.escape(current)}</b>" if current else "📁 No folder chosen yet."]
+    if folders:
+        lines.append("Folders: " + ", ".join(html.escape(f) for f in folders))
+    lines.append("Send a folder name (a new name creates the folder):")
+    markup = (
+        ReplyKeyboardMarkup([folders[i : i + 2] for i in range(0, len(folders), 2)], one_time_keyboard=True, resize_keyboard=True)
+        if folders
+        else None
+    )
+    await message.reply_html("\n".join(lines), reply_markup=markup)
+
+
+async def choose_folder(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    """The reply to /folder: remember the folder, creating it if needed."""
+    message = update.effective_message
+    name = library.valid_folder_name(text)
+    if name is None:
+        await message.reply_text("❌ Invalid folder name. Use a plain name without / \\ or a leading dot. Try again:")
+        return
+    path = library.MUSIC_BASE_DIR / name
+    existed = path.is_dir()
+    try:
+        await asyncio.to_thread(path.mkdir, exist_ok=True)
+    except OSError as exc:
+        await message.reply_text(f"❌ Couldn't create {path}: {exc}")
+        return
+    context.user_data.pop("awaiting", None)
+    users.set_folder(update.effective_user.id, name)
+    log.info("User %s chose library folder %r", update.effective_user.id, name)
+    await message.reply_html(
+        f"📁 Folder: <b>{html.escape(name)}</b> ({'existing' if existed else 'created'})",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+
+
+@admin_only
+async def handle_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/add: start a new batch of music files to save with /save."""
+    context.user_data.pop("awaiting", None)
+    old = context.user_data.get("batch")
+    context.user_data["batch"] = {"files": [], "status": None, "lock": asyncio.Lock()}
+    folder = users.folder(update.effective_user.id)
+    lines = ["📥 Send me music files, then /save."]
+    if old and old["files"]:
+        lines.append(f"(The previous {len(old['files'])} unsaved files were dropped.)")
+    if folder:
+        lines.append(f"They'll go to <b>{html.escape(folder)}</b>.")
+    else:
+        lines.append("⚠️ No folder chosen yet — use /folder before /save.")
+    await update.effective_message.reply_html("\n".join(lines))
+
+
+async def handle_batch_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """A music file sent after /add. Ignored unless the user is an admin with an open batch."""
+    batch = context.user_data.get("batch")
+    user = update.effective_user
+    if batch is None or user is None or not users.is_admin(user.id):
+        return
+    message = update.effective_message
+    file = message.audio or message.document
+    mime = file.mime_type or ""
+    name = file.file_name or f"{file.file_unique_id}{mimetypes.guess_extension(mime) or ''}"
+    if message.document and not (mime.startswith("audio/") or Path(name).suffix.lower() in AUDIO_EXTENSIONS):
+        await message.reply_text(f"❌ {name} doesn't look like a music file, skipped.")
+        return
+    if (file.file_size or 0) > TELEGRAM_DOWNLOAD_LIMIT:
+        await message.reply_text(f"❌ {name} is over 20 MB — Telegram doesn't let bots download files that big.")
+        return
+    batch["files"].append(BatchFile(file.file_id, name, file.file_size or 0))
+
+    async with batch["lock"]:  # files sent together arrive at once; keep a single status message
+        text = f"📥 Got {len(batch['files'])} file(s). Send more or /save."
+        try:
+            if batch["status"] is None:
+                batch["status"] = await message.reply_text(text)
+            else:
+                await batch["status"].edit_text(text)
+        except TelegramError:
+            pass  # "not modified" or flood control; /save reports the real count
+
+
+def _file_one(staged: Path, original_name: str, base: Path, folder: str) -> tuple[str, Path | str]:
+    """Blocking: tag-read and move one staged file. Returns (saved|exists, target) or (failed, reason)."""
+    try:
+        target = library.target_path(base, folder, library.read_tags(staged), original_name)
+    except library.NotAudio:
+        return "failed", "not a music file"
+    except ValueError as exc:
+        return "failed", str(exc)
+    try:
+        return ("saved" if library.place(staged, target, overwrite=False) else "exists"), target
+    except OSError as exc:
+        return "failed", str(exc)
+
+
+def _cleanup_staging(context: ContextTypes.DEFAULT_TYPE, batch_id: str, staging_root: Path) -> None:
+    if not any(c.batch == batch_id for c in context.user_data.get("conflicts", {}).values()):
+        shutil.rmtree(staging_root / batch_id, ignore_errors=True)
+
+
+def _relative(path: Path) -> str:
+    try:
+        return str(path.relative_to(library.MUSIC_BASE_DIR))
+    except ValueError:
+        return str(path)
+
+
+@admin_only
+async def handle_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/save: file every music file of the batch into <base>/<folder>/<artist>/(<year>) <album>/."""
+    message = update.effective_message
+    context.user_data.pop("awaiting", None)
+    folder = users.folder(update.effective_user.id)
+    batch = context.user_data.get("batch")
+    if not folder:
+        await message.reply_text("⚠️ Choose a folder first with /folder.")
+        return
+    if not batch or not batch["files"]:
+        await message.reply_text("Nothing to save — use /add and send music files first.")
+        return
+    context.user_data.pop("batch")
+    files: list[BatchFile] = batch["files"]
+    status = await message.reply_text(f"💾 Saving {len(files)} file(s)…")
+
+    base = library.MUSIC_BASE_DIR
+    staging = Path(tempfile.mkdtemp(prefix="music-bot-save-"))
+    batch_id = staging.name
+    saved: list[Path] = []
+    failed: list[str] = []
+    conflicts: list[Conflict] = []
+    for i, f in enumerate(files):
+        staged = staging / f"{i}{Path(f.name).suffix.lower()}"
+        try:
+            await (await context.bot.get_file(f.file_id)).download_to_drive(staged)
+        except TelegramError as exc:
+            failed.append(f"{f.name}: download failed ({exc})")
+            continue
+        outcome, detail = await asyncio.to_thread(_file_one, staged, f.name, base, folder)
+        if outcome == "saved":
+            saved.append(detail)
+        elif outcome == "exists":
+            conflicts.append(Conflict(batch_id, staged, detail))
+        else:
+            failed.append(f"{f.name}: {detail}")
+    log.info("User %s saved %d/%d files to %r", update.effective_user.id, len(saved), len(files), folder)
+
+    lines = [f"✅ Saved {len(saved)}/{len(files)} to <b>{html.escape(folder)}</b>"]
+    lines += [f"• {html.escape(_relative(p))}" for p in saved]
+    if failed:
+        lines.append("❌ Not saved:")
+        lines += [f"• {html.escape(x)}" for x in failed]
+    if conflicts:
+        lines.append(f"⚠️ {len(conflicts)} already exist — choose below.")
+    text = ""
+    for line in lines:  # whole lines only, so no HTML tag or entity is cut
+        if len(text) + len(line) > 3900:
+            text += "\n…"
+            break
+        text += ("\n" if text else "") + line
+    await status.edit_text(text, parse_mode=ParseMode.HTML)
+
+    pending = context.user_data.setdefault("conflicts", {})
+    staging_root = staging.parent
+    for c in conflicts:
+        token = secrets.token_hex(4)
+        pending[token] = c
+        c.message = await message.reply_html(
+            f"⚠️ Already exists: <code>{html.escape(_relative(c.target))}</code>",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("Overwrite", callback_data=f"lib:ow:{token}"),
+                  InlineKeyboardButton("Skip", callback_data=f"lib:sk:{token}")]]
+            ),
+        )
+    if len(conflicts) > 1:
+        await message.reply_text(
+            f"{len(conflicts)} files already exist:",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("Overwrite all", callback_data=f"lib:owall:{batch_id}"),
+                  InlineKeyboardButton("Skip all", callback_data=f"lib:skall:{batch_id}")]]
+            ),
+        )
+    _cleanup_staging(context, batch_id, staging_root)
+
+
+@admin_only
+async def handle_conflict(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Overwrite/Skip buttons for files /save found already in the library."""
+    query = update.callback_query
+    _, action, ref = query.data.split(":", 2)
+    pending: dict[str, Conflict] = context.user_data.get("conflicts", {})
+    tokens = [t for t, c in pending.items() if c.batch == ref] if action.endswith("all") else [ref]
+    tokens = [t for t in tokens if t in pending]
+    if not tokens:
+        await query.answer("Already handled or expired.")
+        await query.edit_message_reply_markup(None)
+        return
+    await query.answer()
+    overwrite = action.startswith("ow")
+    done = 0
+    for token in tokens:
+        c = pending.pop(token)
+        rel = html.escape(_relative(c.target))
+        try:
+            if overwrite:
+                await asyncio.to_thread(library.place, c.staged, c.target, True)
+                text = f"♻️ Overwritten: <code>{rel}</code>"
+            else:
+                c.staged.unlink(missing_ok=True)
+                text = f"⏭ Skipped: <code>{rel}</code>"
+            done += 1
+        except OSError as exc:
+            text = f"❌ Couldn't overwrite <code>{rel}</code>: {html.escape(str(exc))}"
+        if not action.endswith("all"):
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML)
+        elif c.message is not None:
+            try:
+                await c.message.edit_text(text, parse_mode=ParseMode.HTML)
+            except TelegramError:
+                pass
+        _cleanup_staging(context, c.batch, c.staged.parent.parent)
+    if action.endswith("all"):
+        verb = "Overwritten" if overwrite else "Skipped"
+        await query.edit_message_text(f"{verb} {done}/{len(tokens)} files.")
+
+
+# --------------------------------------------------------------------------- #
 
 
 async def post_init(app: Application) -> None:
@@ -1485,6 +1756,12 @@ def main() -> None:
     app.add_handler(TypeHandler(Update, track_user), group=-1)
     app.add_handler(CommandHandler(["start", "help"], start))
     app.add_handler(CommandHandler("grand", handle_grand))
+    private = filters.ChatType.PRIVATE
+    app.add_handler(CommandHandler("folder", handle_folder, filters=private))
+    app.add_handler(CommandHandler("add", handle_add, filters=private))
+    app.add_handler(CommandHandler("save", handle_save, filters=private))
+    app.add_handler(MessageHandler(private & (filters.AUDIO | filters.Document.ALL), handle_batch_file))
+    app.add_handler(CallbackQueryHandler(handle_conflict, pattern=r"^lib:"))
     app.add_handler(CommandHandler("album", handle_album_command, filters=filters.ChatType.PRIVATE))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, handle_text))
     app.add_handler(CallbackQueryHandler(handle_pick, pattern=r"^dl:"))
