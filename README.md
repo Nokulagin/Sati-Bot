@@ -225,6 +225,31 @@ With Docker, the library is mounted into the container at the same path (see `co
 The container runs as user `bot` (uid 1000), which must be able to write there, for example
 `sudo chown -R 1000 /var/navidrome/music`, or give the group write access.
 
+## Editing tags (admins)
+
+`/edit` browses the folder chosen with `/folder`: pick an artist, an album, then a song. The song
+card shows its tags and has a button per field: Title, Artist, Album artist, Album, Year,
+Track №, Genre and Cover.
+
+- Send the new value after picking a field; `-` clears it (not for Title). Year must be 4
+  digits, Track № a number like `3` or `3/12`.
+- For Artist, Album artist, Album, Year, Genre and Cover the bot asks where to apply it:
+  **This song**, **Whole album** (the files in the song's album folder) or **All by artist**
+  (every file in the artist's folder). Title and Track № change only the one song.
+- **Cover:** the bot looks the album up at iTunes, Deezer, MusicBrainz (Cover Art Archive) and,
+  with `LASTFM_API_KEY`, Last.fm, and shows the images it found to pick from. You can also send
+  your own: a square JPEG or PNG of at least 1000×1000 px, ideally as a file (photos are
+  compressed by Telegram). Covers are cropped to a square of at most 1000 px. For a whole album
+  or artist the cover is embedded in every song and also saved as `cover.jpg` in each album
+  folder, because Navidrome prefers that file to embedded art.
+- **Files follow their tags:** after a change that affects the path
+  (`<folder>/<album artist>/(<year>) <album>/<NN>. <title>.<ext>`), each file moves to its new
+  place, with its `.lrc`/`.txt` lyrics. Folders left without music are removed, and their cover
+  image moves to the album's new folder. Folders that still hold other files are kept and
+  listed in the summary.
+- If another file already has the new path, the bot asks: **Overwrite** it, or **Keep here**
+  (the song's tags still change but it stays where it is).
+
 ## Adding a platform
 
 Platforms live in `sources.py`. To add one, subclass `Source`, give it a short

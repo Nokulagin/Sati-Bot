@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
 
+import mutagen
 import yt_dlp
 from dotenv import load_dotenv
 from telegram import (
@@ -38,6 +39,7 @@ from telegram import (
     InlineQueryResultArticle,
     InlineQueryResultCachedAudio,
     InputMediaAudio,
+    InputMediaPhoto,
     InputTextMessageContent,
     LinkPreviewOptions,
     ReplyKeyboardMarkup,
@@ -60,7 +62,7 @@ from telegram.ext import (
 
 from albums import Album, album_cache_prefix, album_tracks, find_uploads, search_albums
 from catalog import catalog_meta, is_catalog_key
-from metadata import TrackMeta, enrich, guess_artist_title
+from metadata import TrackMeta, _ffmpeg_square, enrich, guess_artist_title
 from search import SearchFailed, parse_query, pick_confident
 from sources import (
     SOURCES,
@@ -73,6 +75,7 @@ from sources import (
     resolve,
 )
 
+import covers
 import library
 import names
 import search as search_pipeline
@@ -888,9 +891,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     message = update.effective_message
     query = message.text.strip()
 
-    if context.user_data.get("awaiting") == "folder" and users.is_admin(update.effective_user.id):
-        await choose_folder(update, context, query)
-        return
+    awaiting = context.user_data.get("awaiting")
+    if awaiting and users.is_admin(update.effective_user.id):
+        if awaiting == "folder":
+            await choose_folder(update, context, query)
+            return
+        if awaiting == "edit_value":
+            await receive_edit_value(update, context, message.text)
+            return
     if url := find_collection(query):
         await run_album_job(context, message.chat_id, playlist_loader(url))
         return
@@ -1477,7 +1485,6 @@ async def handle_grand(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 # --------------------------------------------------------------------------- #
 
 TELEGRAM_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # getFile refuses bigger files on the cloud Bot API
-AUDIO_EXTENSIONS = {".mp3", ".flac", ".m4a", ".mp4", ".aac", ".ogg", ".oga", ".opus", ".wav", ".wma", ".aiff", ".ape", ".wv"}
 
 
 @dataclass
@@ -1560,16 +1567,24 @@ async def handle_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 async def handle_batch_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """A music file sent after /add. Ignored unless the user is an admin with an open batch."""
-    batch = context.user_data.get("batch")
+    """A file or photo in private chat: a cover for the tag editor, or a music file after /add.
+
+    Ignored unless the user is an admin waiting for a cover or with an open batch.
+    """
     user = update.effective_user
-    if batch is None or user is None or not users.is_admin(user.id):
+    if user is None or not users.is_admin(user.id):
         return
+    if context.user_data.get("awaiting") == "edit_cover":
+        await receive_edit_cover(update, context)
+        return
+    batch = context.user_data.get("batch")
     message = update.effective_message
     file = message.audio or message.document
+    if batch is None or file is None:
+        return
     mime = file.mime_type or ""
     name = file.file_name or f"{file.file_unique_id}{mimetypes.guess_extension(mime) or ''}"
-    if message.document and not (mime.startswith("audio/") or Path(name).suffix.lower() in AUDIO_EXTENSIONS):
+    if message.document and not (mime.startswith("audio/") or Path(name).suffix.lower() in library.AUDIO_EXTENSIONS):
         await message.reply_text(f"❌ {name} doesn't look like a music file, skipped.")
         return
     if (file.file_size or 0) > TELEGRAM_DOWNLOAD_LIMIT:
@@ -1733,6 +1748,486 @@ async def handle_conflict(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 # --------------------------------------------------------------------------- #
+# Tag editor (admins): /edit browses <folder>/<artist>/<album>/<song> and edits tags
+# --------------------------------------------------------------------------- #
+
+EDIT_FIELDS = {
+    "title": "Title",
+    "artist": "Artist",
+    "albumartist": "Album artist",
+    "album": "Album",
+    "date": "Year",
+    "tracknumber": "Track №",
+    "genre": "Genre",
+    "cover": "🖼 Cover",
+}
+SONG_ONLY_FIELDS = {"title", "tracknumber"}
+EDIT_SCOPES = {"song": "This song", "album": "Whole album", "artist": "All by artist"}
+EDIT_PAGE_SIZE = 10
+COVER_HINT = (
+    "Send your own cover: a square JPEG or PNG, at least 1000×1000 px. "
+    "Send it as a file to avoid Telegram's compression (a photo works too)."
+)
+
+
+def _edit_root(user_id: int) -> Path | None:
+    folder = users.folder(user_id)
+    return library.MUSIC_BASE_DIR / folder if folder else None
+
+
+def _close_button() -> InlineKeyboardButton:
+    return InlineKeyboardButton("✖️ Close", callback_data="ed:x")
+
+
+def _render_edit(state: dict) -> tuple[str, InlineKeyboardMarkup]:
+    """Blocking: the editor message for the current level (re-reads the folders)."""
+    root: Path = state["root"]
+    # A folder may have moved away under us (edits, other admins): fall back to the nearest level that exists.
+    if state["level"] == "song" and not (state["song"] and state["song"].is_file()):
+        state["level"] = "songs"
+    if state["level"] == "songs" and not (state["album"] and state["album"].is_dir()):
+        state["level"] = "albums"
+    if state["level"] == "albums" and not (state["artist"] and state["artist"].is_dir()):
+        state["level"] = "artists"
+
+    level = state["level"]
+    if level == "song":
+        song: Path = state["song"]
+        tags = library.read_all(song)
+        lines = [f"🎵 <b>{html.escape(song.name)}</b>", f"<code>{html.escape(str(song.relative_to(root)))}</code>", ""]
+        for key, label in EDIT_FIELDS.items():
+            if key == "cover":
+                lines.append(f"{label}: {'yes' if tags['has_cover'] else '—'}")
+            else:
+                lines.append(f"{label}: {html.escape(tags[key]) if tags[key] else '—'}")
+        lines += ["", "Pick a field to edit:"]
+        buttons = [InlineKeyboardButton(label, callback_data=f"ed:f:{key}") for key, label in EDIT_FIELDS.items()]
+        rows = [buttons[i : i + 3] for i in range(0, len(buttons), 3)]
+        rows.append([InlineKeyboardButton("⬆️ Back", callback_data="ed:u"), _close_button()])
+        return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+    if level == "artists":
+        items, heading = library.list_dirs(root), f"📁 <b>{html.escape(root.name)}</b> — choose an artist:"
+    elif level == "albums":
+        items, heading = library.list_dirs(state["artist"]), f"🎤 <b>{html.escape(state['artist'].name)}</b> — choose an album:"
+    else:
+        items, heading = library.list_audio(state["album"]), f"💿 <b>{html.escape(state['album'].name)}</b> — choose a song:"
+    state["items"] = items
+    pages = max(1, -(-len(items) // EDIT_PAGE_SIZE))
+    page = state["page"] = min(state["page"], pages - 1)
+    start = page * EDIT_PAGE_SIZE
+    rows = [
+        [InlineKeyboardButton(shorten(p.name, 60), callback_data=f"ed:o:{start + i}")]
+        for i, p in enumerate(items[start : start + EDIT_PAGE_SIZE])
+    ]
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("◀️", callback_data=f"ed:p:{page - 1}"))
+    if pages > 1:
+        nav.append(InlineKeyboardButton(f"{page + 1}/{pages}", callback_data="noop"))
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton("▶️", callback_data=f"ed:p:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append(([InlineKeyboardButton("⬆️ Back", callback_data="ed:u")] if level != "artists" else []) + [_close_button()])
+    text = heading if items else heading + "\n\n(empty)"
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def _show_edit(state: dict, message=None) -> None:
+    """Show the editor in ``message`` (edited) or, without one, as a new message that becomes the editor."""
+    text, markup = await asyncio.to_thread(_render_edit, state)
+    if message is None:
+        state["msg"] = await state["chat"].reply_html(text, reply_markup=markup)
+        return
+    try:
+        await message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+    except BadRequest as exc:
+        if "not modified" not in str(exc):
+            raise
+
+
+async def _new_editor_message(state: dict, message, text: str, markup: InlineKeyboardMarkup) -> None:
+    """Move the editor to a new message below the user's reply, removing the old message's buttons."""
+    old = state.get("msg")
+    if old is not None:
+        try:
+            await old.edit_reply_markup(None)
+        except TelegramError:
+            pass
+    state["msg"] = await message.reply_html(text, reply_markup=markup)
+
+
+@admin_only
+async def handle_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/edit: browse the chosen library folder and edit tags."""
+    message = update.effective_message
+    context.user_data.pop("awaiting", None)
+    root = _edit_root(update.effective_user.id)
+    if root is None:
+        await message.reply_text("⚠️ Choose a folder first with /folder.")
+        return
+    if not root.is_dir():
+        await message.reply_text(f"❌ The folder {root} doesn't exist — choose another with /folder.")
+        return
+    state = {
+        "root": root, "folder": root.name, "chat": message, "level": "artists", "page": 0,
+        "artist": None, "album": None, "song": None, "items": [], "field": None, "value": None, "covers": [],
+    }
+    context.user_data["edit"] = state
+    await _show_edit(state)
+
+
+def _scope_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(label, callback_data=f"ed:s:{key}") for key, label in EDIT_SCOPES.items()],
+         [InlineKeyboardButton("↩️ Back", callback_data="ed:b")]]
+    )
+
+
+def _describe_value(field: str, value) -> str:
+    if field == "cover":
+        return "the new cover"
+    return f"<b>{html.escape(value)}</b>" if value is not None else "<i>(cleared)</i>"
+
+
+def check_edit_value(field: str, text: str) -> tuple[bool, str | None]:
+    """(ok, value) for a typed value; value None clears the tag."""
+    text = text.strip()
+    if text == "-":
+        return field != "title", None
+    if not text or len(text) > 200:
+        return False, None
+    if field == "date" and not re.fullmatch(r"\d{4}", text):
+        return False, None
+    if field == "tracknumber":
+        match = re.fullmatch(r"(\d{1,3})(?:/(\d{1,3}))?", text)
+        if not match or int(match.group(1)) == 0:
+            return False, None
+    return True, text
+
+
+async def receive_edit_value(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    """The admin typed a new value for the field picked in the editor."""
+    state = context.user_data.get("edit")
+    message = update.effective_message
+    if not state or not state.get("field"):
+        context.user_data.pop("awaiting", None)
+        return
+    field = state["field"]
+    ok, value = check_edit_value(field, text)
+    if not ok:
+        hints = {"date": "a 4-digit year", "tracknumber": "a track number like 3 or 3/12", "title": "a non-empty title"}
+        await message.reply_text(f"❌ Send {hints.get(field, 'a value up to 200 characters')}, or - to clear it. Try again:")
+        return
+    context.user_data.pop("awaiting", None)
+    state["value"] = value
+    if field in SONG_ONLY_FIELDS:
+        await apply_edit(context, state, "song", message)
+        return
+    await _new_editor_message(
+        state, message, f"Set {EDIT_FIELDS[field]} to {_describe_value(field, value)} for:", _scope_markup()
+    )
+
+
+async def receive_edit_cover(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """The admin sent their own cover image."""
+    state = context.user_data.get("edit")
+    message = update.effective_message
+    if not state:
+        context.user_data.pop("awaiting", None)
+        return
+    if message.photo:
+        file = message.photo[-1]  # the largest size
+    elif message.document and (message.document.mime_type or "").startswith("image/"):
+        file = message.document
+    else:
+        await message.reply_text("❌ That isn't an image. " + COVER_HINT)
+        return
+    if (file.file_size or 0) > TELEGRAM_DOWNLOAD_LIMIT:
+        await message.reply_text("❌ That image is over 20 MB. " + COVER_HINT)
+        return
+    with tempfile.TemporaryDirectory(prefix="music-bot-cover-") as tmp:
+        src = Path(tmp) / "src"
+        await (await context.bot.get_file(file.file_id)).download_to_drive(src)
+        jpeg = await asyncio.to_thread(_square_cover, src.read_bytes())
+    if jpeg is None:
+        await message.reply_text("❌ I couldn't read that image. " + COVER_HINT)
+        return
+    context.user_data.pop("awaiting", None)
+    state["value"] = jpeg
+    await _new_editor_message(state, message, "Use this cover for:", _scope_markup())
+
+
+def _square_cover(data: bytes) -> bytes | None:
+    """Blocking: center-crop to a square JPEG of at most 1000 px, as downloaded covers are."""
+    with tempfile.TemporaryDirectory(prefix="music-bot-cover-") as tmp:
+        src, dst = Path(tmp) / "src", Path(tmp) / "cover.jpg"
+        src.write_bytes(data)
+        return dst.read_bytes() if _ffmpeg_square(src, dst, 1000, 2) else None
+
+
+@dataclass
+class EditResult:
+    changed: int
+    total: int
+    moved: dict
+    clashes: list
+    removed: list
+    kept: list
+    failed: list
+
+
+def _edit_files(state: dict, scope: str) -> list[Path]:
+    song: Path = state["song"]
+    if scope == "album":
+        return library.list_audio(song.parent)
+    if scope == "artist":
+        return library.list_audio(state["artist"], recursive=True)
+    return [song]
+
+
+def _apply_edit_blocking(files: list[Path], field: str, value, root: Path, scope: str) -> EditResult:
+    changed, failed = 0, []
+    for f in files:
+        try:
+            if field == "cover":
+                library.embed_cover(f, value)
+            else:
+                library.write_tags(f, {field: value})
+            changed += 1
+        except (library.NotAudio, ValueError, OSError, mutagen.MutagenError) as exc:
+            failed.append(f"{f.name}: {exc}")
+    if field == "cover" and scope != "song":
+        for album_dir in {f.parent for f in files}:
+            try:
+                library.save_folder_cover(album_dir, value)
+            except OSError as exc:
+                failed.append(f"{album_dir.name}/cover.jpg: {exc}")
+
+    moved: dict[Path, Path] = {}
+    clashes: list[library.Clash] = []
+    if field != "cover":
+        for f in files:
+            try:
+                result = library.relocate(f, root.parent, root.name)
+            except (library.NotAudio, ValueError, OSError) as exc:
+                failed.append(f"{f.name}: not moved ({exc})")
+                continue
+            if isinstance(result, library.Clash):
+                clashes.append(result)
+            elif result is not None:
+                moved[f] = result
+    removed, kept = library.tidy([old.parent for old in moved], root, _homes(moved))
+    return EditResult(changed, len(files), moved, clashes, removed, kept, failed)
+
+
+def _homes(moved: dict[Path, Path]) -> dict[Path, Path]:
+    """Old folder -> new folder, for folders whose moved tracks all went to the same place."""
+    targets: dict[Path, set[Path]] = {}
+    for old, new in moved.items():
+        targets.setdefault(old.parent, set()).add(new.parent)
+    return {old: next(iter(new)) for old, new in targets.items() if len(new) == 1}
+
+
+def _follow(state: dict, moved: dict[Path, Path]) -> None:
+    """Point the editor at the song's new place after it moved."""
+    song = state["song"] = moved.get(state["song"], state["song"])
+    root: Path = state["root"]
+    rel = song.relative_to(root).parts if song.is_relative_to(root) else ()
+    if len(rel) >= 3:
+        state["artist"], state["album"] = root / rel[0], root / rel[0] / rel[1]
+
+
+async def apply_edit(context: ContextTypes.DEFAULT_TYPE, state: dict, scope: str, message) -> None:
+    field, value = state["field"], state["value"]
+    files = await asyncio.to_thread(_edit_files, state, scope)
+    result = await asyncio.to_thread(_apply_edit_blocking, files, field, value, state["root"], scope)
+    log.info(
+        "Tag edit by %s: %s=%r on %d files (%s), moved %d, clashes %d",
+        message.chat_id, field, "<image>" if field == "cover" else value, len(files), scope,
+        len(result.moved), len(result.clashes),
+    )
+    root: Path = state["root"]
+    lines = [f"✅ {EDIT_FIELDS[field]} set to {_describe_value(field, value)} on {result.changed}/{result.total} songs."]
+    if result.moved:
+        lines.append(f"📦 Moved {len(result.moved)} files.")
+    if result.removed:
+        lines.append("🧹 Removed empty folders: " + ", ".join(html.escape(str(p.relative_to(root))) for p in result.removed))
+    if result.kept:
+        lines.append("📂 Kept (other files inside): " + ", ".join(html.escape(str(p.relative_to(root))) for p in result.kept))
+    if result.failed:
+        lines.append("❌ Problems:")
+        lines += [f"• {html.escape(x)}" for x in result.failed[:20]]
+    if result.clashes:
+        lines.append(f"⚠️ {len(result.clashes)} files couldn't move — another file is already there. Choose below.")
+    await message.reply_html("\n".join(lines))
+
+    clashes = context.user_data.setdefault("edit_clashes", {})
+    for clash in result.clashes:
+        token = secrets.token_hex(4)
+        clashes[token] = clash
+        await message.reply_html(
+            f"⚠️ <code>{html.escape(str(clash.source.relative_to(root)))}</code> should move to "
+            f"<code>{html.escape(str(clash.target.relative_to(root)))}</code>, which already exists.",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("Overwrite", callback_data=f"ed:cl:ow:{token}"),
+                  InlineKeyboardButton("Keep here", callback_data=f"ed:cl:kp:{token}")]]
+            ),
+        )
+
+    _follow(state, result.moved)
+    state["field"] = state["value"] = None
+    state["covers"] = []
+    state["level"] = "song"
+    old = state.get("msg")
+    if old is not None:
+        try:
+            await old.edit_reply_markup(None)
+        except TelegramError:
+            pass
+    state["chat"] = message
+    await _show_edit(state)
+
+
+async def _pick_field(query, context: ContextTypes.DEFAULT_TYPE, state: dict, field: str) -> None:
+    state["field"], state["value"] = field, None
+    back = InlineKeyboardMarkup([[InlineKeyboardButton("↩️ Back", callback_data="ed:b")]])
+    if field != "cover":
+        current = (await asyncio.to_thread(library.read_all, state["song"]))[field]
+        context.user_data["awaiting"] = "edit_value"
+        await query.answer()
+        await query.edit_message_text(
+            f"Send the new <b>{EDIT_FIELDS[field]}</b> (now: {html.escape(current) if current else '—'}).\n"
+            + ("" if field == "title" else "Send - to clear it."),
+            parse_mode=ParseMode.HTML,
+            reply_markup=back,
+        )
+        return
+
+    await query.answer("🔎 Looking for covers…")
+    await query.edit_message_text("🔎 Looking for covers…")
+    tags = await asyncio.to_thread(library.read_all, state["song"])
+    found = await asyncio.to_thread(covers.find_covers, tags["albumartist"] or tags["artist"], tags["album"])
+    state["covers"] = found
+    context.user_data["awaiting"] = "edit_cover"
+    if found:
+        media = [InputMediaPhoto(c.data, caption=f"{i + 1} · {c.source}") for i, c in enumerate(found)]
+        try:
+            await query.message.reply_media_group(media)
+        except TelegramError:
+            log.warning("Couldn't send cover candidates", exc_info=True)
+        numbers = [InlineKeyboardButton(str(i + 1), callback_data=f"ed:c:{i}") for i in range(len(found))]
+        rows = [numbers[i : i + 4] for i in range(0, len(numbers), 4)]
+        rows.append([InlineKeyboardButton("↩️ Back", callback_data="ed:b")])
+        text = "Pick a cover above.\n\n" + COVER_HINT
+        await _new_editor_message(state, query.message, text, InlineKeyboardMarkup(rows))
+    else:
+        await query.edit_message_text("😕 No covers found.\n\n" + COVER_HINT, reply_markup=back)
+
+
+@admin_only
+async def handle_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    parts = query.data.split(":")
+    action = parts[1]
+
+    if action == "cl":
+        await _resolve_edit_clash(query, context, parts[2], parts[3])
+        return
+
+    state = context.user_data.get("edit")
+    if state is None:
+        await query.answer("This editor has expired — send /edit again.", show_alert=True)
+        await query.edit_message_reply_markup(None)
+        return
+    if action == "x":
+        context.user_data.pop("edit", None)
+        if context.user_data.get("awaiting", "").startswith("edit"):
+            context.user_data.pop("awaiting")
+        await query.answer()
+        await query.edit_message_text("✏️ Editor closed.")
+        return
+
+    state["msg"] = query.message
+    if action == "o":
+        index = int(parts[2])
+        if index >= len(state["items"]):
+            await query.answer("This list changed — try again.")
+            await _show_edit(state, query.message)
+            return
+        item = state["items"][index]
+        nxt = {"artists": ("artist", "albums"), "albums": ("album", "songs"), "songs": ("song", "song")}[state["level"]]
+        state[nxt[0]], state["level"], state["page"] = item, nxt[1], 0
+    elif action == "p":
+        state["page"] = int(parts[2])
+    elif action == "u":
+        state["level"] = {"song": "songs", "songs": "albums", "albums": "artists"}.get(state["level"], "artists")
+        state["page"] = 0
+    elif action == "b":  # back from a field prompt to the song card
+        if context.user_data.get("awaiting", "").startswith("edit"):
+            context.user_data.pop("awaiting")
+        state["field"] = state["value"] = None
+        state["level"] = "song"
+    elif action == "f":
+        await _pick_field(query, context, state, parts[2])
+        return
+    elif action == "c":
+        index = int(parts[2])
+        if index >= len(state["covers"]):
+            await query.answer("These covers have expired.")
+            return
+        jpeg = await asyncio.to_thread(_square_cover, state["covers"][index].data)
+        if jpeg is None:
+            await query.answer("Couldn't use this image, pick another.", show_alert=True)
+            return
+        context.user_data.pop("awaiting", None)
+        state["value"] = jpeg
+        await query.answer()
+        await query.edit_message_text(f"Use cover {index + 1} for:", reply_markup=_scope_markup())
+        return
+    elif action == "s":
+        if not state.get("field") or (state["value"] is None and state["field"] == "cover"):
+            await query.answer("Pick a field first.")
+            return
+        await query.answer("✏️ Saving…")
+        await query.edit_message_reply_markup(None)
+        await apply_edit(context, state, parts[2], query.message)
+        return
+    await query.answer()
+    await _show_edit(state, query.message)
+
+
+async def _resolve_edit_clash(query, context: ContextTypes.DEFAULT_TYPE, choice: str, token: str) -> None:
+    clash = context.user_data.get("edit_clashes", {}).pop(token, None)
+    if clash is None:
+        await query.answer("Already handled or expired.")
+        await query.edit_message_reply_markup(None)
+        return
+    await query.answer()
+    base = library.MUSIC_BASE_DIR
+    rel = html.escape(str(clash.target.relative_to(base)) if clash.target.is_relative_to(base) else str(clash.target))
+    if choice == "kp":
+        await query.edit_message_text(f"⏭ Kept where it is (tags are updated). Not moved to <code>{rel}</code>.", parse_mode=ParseMode.HTML)
+        return
+
+    def overwrite() -> list[Path]:
+        library.move_with_sidecars(clash.source, clash.target, overwrite=True)
+        root = base / clash.target.relative_to(base).parts[0]
+        removed, _ = library.tidy([clash.source.parent], root, {clash.source.parent: clash.target.parent})
+        return removed
+
+    try:
+        removed = await asyncio.to_thread(overwrite)
+    except OSError as exc:
+        await query.edit_message_text(f"❌ Couldn't overwrite <code>{rel}</code>: {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
+        return
+    text = f"♻️ Overwritten: <code>{rel}</code>"
+    if removed:
+        text += f"\n🧹 Removed {len(removed)} empty folder(s)."
+    await query.edit_message_text(text, parse_mode=ParseMode.HTML)
+
+# --------------------------------------------------------------------------- #
 
 
 async def post_init(app: Application) -> None:
@@ -1760,7 +2255,9 @@ def main() -> None:
     app.add_handler(CommandHandler("folder", handle_folder, filters=private))
     app.add_handler(CommandHandler("add", handle_add, filters=private))
     app.add_handler(CommandHandler("save", handle_save, filters=private))
-    app.add_handler(MessageHandler(private & (filters.AUDIO | filters.Document.ALL), handle_batch_file))
+    app.add_handler(MessageHandler(private & (filters.AUDIO | filters.Document.ALL | filters.PHOTO), handle_batch_file))
+    app.add_handler(CommandHandler("edit", handle_edit, filters=private))
+    app.add_handler(CallbackQueryHandler(handle_edit_callback, pattern=r"^ed:"))
     app.add_handler(CallbackQueryHandler(handle_conflict, pattern=r"^lib:"))
     app.add_handler(CommandHandler("album", handle_album_command, filters=filters.ChatType.PRIVATE))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, handle_text))
