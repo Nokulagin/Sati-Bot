@@ -6,8 +6,13 @@ services:
     environment:
       # Overrides CACHE_FILE from .env so the cache lives in the persistent volume.
       CACHE_FILE: /data/file_ids.json
+      USERS_DB: /data/users.db
+      MUSIC_BASE_DIR: ${MUSIC_BASE_DIR:-/var/navidrome/music}
     volumes:
       - bot-data:/data
+      # The Navidrome library, at the same path inside the container. The container's "bot" user
+      # must be able to write there.
+      - ${MUSIC_BASE_DIR:-/var/navidrome/music}:${MUSIC_BASE_DIR:-/var/navidrome/music}
     logging:
       driver: json-file
       options:

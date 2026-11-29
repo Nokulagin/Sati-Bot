@@ -11,11 +11,12 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY *.py ./
 
-# Run as an ordinary user; /data holds file_ids.json and survives rebuilds (see compose.yaml).
+# Run as an ordinary user; /data holds file_ids.json and users.db and survives rebuilds (see compose.yaml).
 RUN useradd --create-home bot && mkdir /data && chown bot /data
 USER bot
 ENV PYTHONUNBUFFERED=1 \
     CACHE_FILE=/data/file_ids.json \
+    USERS_DB=/data/users.db \
     PATH="/home/bot/.local/bin:$PATH"
 
 # YouTube changes often and old yt-dlp versions stop working, so every start pulls the latest

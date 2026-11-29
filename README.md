@@ -187,6 +187,69 @@ the chat (cover, year, track list) and sends the tracks to your private chat
 with the bot. The card then shows how many were sent. Anyone who has never
 pressed Start in the bot gets a note on the card asking them to.
 
+## Users & roles
+
+Everyone who uses the bot is stored in an SQLite database (`USERS_DB`, `users.db` by default;
+in Docker it lives in the `bot-data` volume). The `users` table holds the Telegram user id, the
+username, the role (`admin` or `user`) and two counters: `download_track_count` and
+`download_album_count`. A track counts once it has actually been delivered. A downloaded album
+or playlist adds 1 to the album counter and the number of tracks sent to the track counter.
+
+Admins can change roles with `/grand <user id> <admin|user>`. Admin commands don't answer
+non-admins at all; such attempts are logged. The owner's id (`ADMINS` in `users.py`) is made
+admin again on every start.
+
+Downloads are served first-in-first-out across all users, `MAX_CONCURRENT_DOWNLOADS` at a time.
+An album is queued as all of its tracks at once, so a track requested after an album is
+downloaded after that album's tracks.
+
+## Library upload (admins)
+
+Admins can put music files straight into the Navidrome library (`MUSIC_BASE_DIR`,
+`/var/navidrome/music` by default):
+
+1. `/folder` lists the folders in the library and shows them as buttons. Send a folder name to
+   choose it; a new name creates the folder. The choice is remembered until the next `/folder`.
+2. `/add`, then send the music files (as audio or as files).
+3. `/save` files each one by its own tags:
+   `<folder>/<album artist>/(<year>) <album>/<NN>. <title>.<ext>`.
+   Album artist falls back to artist, then composer, then "Unknown Artist"; a missing album
+   becomes "Unknown Album"; without a year the album folder is just the album name; without a
+   track number the file is just the title. Tracks on disc 2 and later are named `2-03. Title`.
+   If a file is already there, the bot asks whether to overwrite or skip it.
+
+Telegram doesn't let bots download files over 20 MB, so bigger files are refused when sent.
+These commands don't answer non-admins; attempts are logged.
+
+With Docker, the library is mounted into the container at the same path (see `compose.yaml`).
+The container runs as user `bot` (uid 1000), which must be able to write there, for example
+`sudo chown -R 1000 /var/navidrome/music`, or give the group write access.
+
+## Editing tags (admins)
+
+`/edit` browses the folder chosen with `/folder`: pick an artist, an album, then a song. The song
+card shows its tags and has a button per field: Title, Artist, Album artist, Album, Year,
+Track №, Genre and Cover.
+
+- Send the new value after picking a field; `-` clears it (not for Title). Year must be 4
+  digits, Track № a number like `3` or `3/12`.
+- For Artist, Album artist, Album, Year, Genre and Cover the bot asks where to apply it:
+  **This song**, **Whole album** (the files in the song's album folder) or **All by artist**
+  (every file in the artist's folder). Title and Track № change only the one song.
+- **Cover:** the bot looks the album up at iTunes, Deezer, MusicBrainz (Cover Art Archive) and,
+  with `LASTFM_API_KEY`, Last.fm, and shows the images it found to pick from. You can also send
+  your own: a square JPEG or PNG of at least 1000×1000 px, ideally as a file (photos are
+  compressed by Telegram). Covers are cropped to a square of at most 1000 px. For a whole album
+  or artist the cover is embedded in every song and also saved as `cover.jpg` in each album
+  folder, because Navidrome prefers that file to embedded art.
+- **Files follow their tags:** after a change that affects the path
+  (`<folder>/<album artist>/(<year>) <album>/<NN>. <title>.<ext>`), each file moves to its new
+  place, with its `.lrc`/`.txt` lyrics. Folders left without music are removed, and their cover
+  image moves to the album's new folder. Folders that still hold other files are kept and
+  listed in the summary.
+- If another file already has the new path, the bot asks: **Overwrite** it, or **Keep here**
+  (the song's tags still change but it stays where it is).
+
 ## Adding a platform
 
 Platforms live in `sources.py`. To add one, subclass `Source`, give it a short
