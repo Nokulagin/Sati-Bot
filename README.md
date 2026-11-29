@@ -187,6 +187,22 @@ the chat (cover, year, track list) and sends the tracks to your private chat
 with the bot. The card then shows how many were sent. Anyone who has never
 pressed Start in the bot gets a note on the card asking them to.
 
+## Users & roles
+
+Everyone who uses the bot is stored in an SQLite database (`USERS_DB`, `users.db` by default;
+in Docker it lives in the `bot-data` volume). The `users` table holds the Telegram user id, the
+username, the role (`admin` or `user`) and two counters: `download_track_count` and
+`download_album_count`. A track counts once it has actually been delivered. A downloaded album
+or playlist adds 1 to the album counter and the number of tracks sent to the track counter.
+
+Admins can change roles with `/grand <user id> <admin|user>`. Admin commands don't answer
+non-admins at all; such attempts are logged. The owner's id (`ADMINS` in `users.py`) is made
+admin again on every start.
+
+Downloads are served first-in-first-out across all users, `MAX_CONCURRENT_DOWNLOADS` at a time.
+An album is queued as all of its tracks at once, so a track requested after an album is
+downloaded after that album's tracks.
+
 ## Adding a platform
 
 Platforms live in `sources.py`. To add one, subclass `Source`, give it a short

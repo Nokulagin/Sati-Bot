@@ -21,7 +21,10 @@ import re
 import secrets
 import tempfile
 import time
+from collections import deque
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 
 import yt_dlp
@@ -47,6 +50,7 @@ from telegram.ext import (
     ContextTypes,
     InlineQueryHandler,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 
@@ -67,6 +71,7 @@ from sources import (
 
 import names
 import search as search_pipeline
+from users import ROLES, UserStore
 
 load_dotenv()
 
@@ -76,6 +81,7 @@ MAX_DURATION = int(os.getenv("MAX_DURATION", "1200"))
 MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "2"))
 MAX_ALBUM_TRACKS = int(os.getenv("MAX_ALBUM_TRACKS", "40"))
 CACHE_FILE = Path(os.getenv("CACHE_FILE", "file_ids.json"))
+USERS_DB = Path(os.getenv("USERS_DB", "users.db"))
 
 TELEGRAM_UPLOAD_LIMIT = 50 * 1024 * 1024
 INLINE_DEBOUNCE_SECONDS = 0.7
@@ -160,8 +166,54 @@ class FileIdCache:
         tmp.replace(self.path)
 
 
+class DownloadQueue:
+    """First-in-first-out download slots shared by every user.
+
+    ``ticket()`` is synchronous, so a request that needs several downloads (an album) can take
+    all its places in the queue at once, before anything else gets in between.
+    """
+
+    def __init__(self, workers: int):
+        self.free = workers
+        self.waiting: deque[asyncio.Future] = deque()
+
+    def ticket(self) -> asyncio.Future:
+        """A future that completes when it's this ticket's turn; call ``release()`` when done."""
+        fut = asyncio.get_running_loop().create_future()
+        if self.free and not self.waiting:
+            self.free -= 1
+            fut.set_result(None)
+        else:
+            self.waiting.append(fut)
+        return fut
+
+    def release(self) -> None:
+        while self.waiting:
+            fut = self.waiting.popleft()
+            if not fut.done():  # skip waiters that were cancelled
+                fut.set_result(None)
+                return
+        self.free += 1
+
+    @asynccontextmanager
+    async def slot(self, ticket: asyncio.Future | None = None):
+        """Wait for ``ticket`` (or a new one) and hold the slot for the block."""
+        ticket = ticket or self.ticket()
+        try:
+            await ticket
+        except asyncio.CancelledError:
+            if ticket.done() and not ticket.cancelled():
+                self.release()  # granted just as we were cancelled: pass it on
+            raise
+        try:
+            yield
+        finally:
+            self.release()
+
+
 cache = FileIdCache(CACHE_FILE)
-download_slots = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+users = UserStore(USERS_DB)
+downloads = DownloadQueue(MAX_CONCURRENT_DOWNLOADS)
 track_locks: dict[str, asyncio.Lock] = {}
 
 
@@ -441,7 +493,7 @@ def audio_filename(track: Download) -> str:
 
 
 async def _download_and_upload(bot, key: str, upload_chat_id: int) -> tuple[str, int]:
-    async with download_slots:
+    async with downloads.slot():
         with tempfile.TemporaryDirectory(prefix="music-bot-") as workdir:
             track = await fetch(key, Path(workdir))
             with track.path.open("rb") as audio:
@@ -485,11 +537,17 @@ class AlbumResult:
     error: str | None = None
 
 
-async def fetch_album_item(item: AlbumItem, root: Path, taken: set[str]) -> AlbumResult:
+def cached_album_item(item: AlbumItem) -> AlbumResult | None:
     if item.cache_key and (file_id := cache.get(item.cache_key)):
         return AlbumResult(item, file_id=file_id)
+    return None
 
-    async with download_slots:
+
+async def fetch_album_item(item: AlbumItem, root: Path, taken: set[str], ticket: asyncio.Future) -> AlbumResult:
+    """Download one album track once ``ticket`` (from ``downloads``) comes up."""
+    async with downloads.slot(ticket):
+        if cached := cached_album_item(item):  # another job sent it while we waited
+            return cached
         workdir = Path(tempfile.mkdtemp(dir=root))
         try:
             if item.key:
@@ -578,18 +636,23 @@ async def deliver_album(
         except BadRequest:
             pass  # "message is not modified"
 
-    async def run(item: AlbumItem) -> AlbumResult:
+    async def run(item: AlbumItem, ticket: asyncio.Future | None) -> AlbumResult:
         nonlocal done
-        result = await fetch_album_item(item, root, taken)
+        result = cached_album_item(item) if ticket is None else None
+        if result is None:
+            result = await fetch_album_item(item, root, taken, ticket)
         done += 1
         await progress()
         return result
 
     taken: set[str] = set()  # uploads already used for a track of this album
     await progress(force=True)
+    # Take the album's places in the download queue all at once (no await in between), in album
+    # order, so the whole album is served before any request that came after it.
+    tickets = [None if cached_album_item(item) else downloads.ticket() for item in items]
     with tempfile.TemporaryDirectory(prefix="music-bot-album-") as root_dir:
         root = Path(root_dir)
-        results = await asyncio.gather(*(run(item) for item in items))
+        results = await asyncio.gather(*(run(item, t) for item, t in zip(items, tickets)))
 
         ready = [r for r in results if r.download or r.file_id]
         failed = [r for r in results if not (r.download or r.file_id)]
@@ -653,11 +716,14 @@ async def run_album_job(context: ContextTypes.DEFAULT_TYPE, chat_id: int, loader
             if not items:
                 await status.edit_text("😕 I couldn't find any tracks there.")
                 return None
-            return await deliver_album(context, chat_id, heading, items[:MAX_ALBUM_TRACKS], status)
+            sent, total = await deliver_album(context, chat_id, heading, items[:MAX_ALBUM_TRACKS], status)
         except Exception:
             log.exception("Album job failed")
             await status.edit_text("❌ Something went wrong while downloading this album.")
             return None
+        if sent:
+            users.add_downloads(chat_id, tracks=sent, albums=1)  # chat_id is the user's private chat
+        return sent, total
     finally:
         context.user_data["album_busy"] = False
 
@@ -782,7 +848,8 @@ async def search_and_download(update: Update, context: ContextTypes.DEFAULT_TYPE
         log.info("Sure about %r: %s (%s)", query, best.key, label)
         await status.edit_text(f"🎯 <b>{html.escape(label)}</b>\n⏳ Downloading…", parse_mode=ParseMode.HTML)
         others = InlineKeyboardMarkup([[InlineKeyboardButton("🔎 Other results", callback_data=f"ls:{search_id}")]])
-        if await deliver_to_chat(context, message.chat_id, best.key, label, message.message_id, status, others):
+        user_id = update.effective_user.id
+        if await deliver_to_chat(context, message.chat_id, user_id, best.key, label, message.message_id, status, others):
             return
         status = await message.reply_text("🔎 Here's everything I found:")
     await show_page(status, search_id, search, items, 0, has_next)
@@ -820,7 +887,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await run_album_job(context, message.chat_id, playlist_loader(url))
         return
     if link := find_link(query):
-        await deliver_to_chat(context, message.chat_id, link.key, link.title, message.message_id)
+        await deliver_to_chat(context, message.chat_id, update.effective_user.id, link.key, link.title, message.message_id)
         return
     await search_and_download(update, context, query)
 
@@ -954,12 +1021,13 @@ async def handle_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         "track",
     )
     await query.answer("⏳ Downloading…")
-    await deliver_to_chat(context, query.message.chat_id, key, label, query.message.message_id)
+    await deliver_to_chat(context, query.message.chat_id, query.from_user.id, key, label, query.message.message_id)
 
 
 async def deliver_to_chat(
     context: ContextTypes.DEFAULT_TYPE,
     chat_id: int,
+    user_id: int,
     key: str,
     label: str,
     reply_to: int,
@@ -967,6 +1035,8 @@ async def deliver_to_chat(
     audio_markup: InlineKeyboardMarkup | None = None,
 ) -> bool:
     """Send the track to the chat; returns whether the user got an answer to act on.
+
+    A delivered track counts towards ``user_id``'s downloads.
 
     That is true when the audio was sent, or when the list of uploads replaced the status message.
     ``status`` reuses an existing progress message; ``audio_markup`` goes under the delivered audio
@@ -1008,6 +1078,7 @@ async def deliver_to_chat(
         await status.edit_text("❌ Something went wrong while downloading this track.")
         return False
 
+    users.add_downloads(user_id, tracks=1)
     await status.delete()
     return True
 
@@ -1290,7 +1361,10 @@ async def handle_chosen_inline(update: Update, context: ContextTypes.DEFAULT_TYP
     inline_message_id = chosen.inline_message_id
     log.info("Inline result %s chosen (inline_message_id=%s)", chosen.result_id, inline_message_id)
     if not inline_message_id:
-        return  # A cached audio was sent — nothing left to do.
+        # A cached audio was sent — nothing left to do but count it.
+        if not chosen.result_id.startswith(("al:", "pl:")):
+            users.add_downloads(chosen.from_user.id, tracks=1)
+        return
     if chosen.result_id.startswith("al:"):
         await handle_chosen_album(context, chosen)
         return
@@ -1305,6 +1379,7 @@ async def handle_chosen_inline(update: Update, context: ContextTypes.DEFAULT_TYP
         await context.bot.edit_message_media(
             inline_message_id=inline_message_id, media=InputMediaAudio(media=file_id)
         )
+        users.add_downloads(chosen.from_user.id, tracks=1)
     except Forbidden:
         await context.bot.edit_message_text(
             f"⚠️ Open @{context.bot.username} and press Start once, then try again.",
@@ -1343,6 +1418,50 @@ async def handle_chosen_inline(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 # --------------------------------------------------------------------------- #
+# Users and admin commands
+# --------------------------------------------------------------------------- #
+
+
+async def track_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Runs before every other handler: keeps each user's row and username current."""
+    if user := update.effective_user:
+        users.touch(user.id, user.username)
+
+
+def admin_only(handler):
+    """Admin commands: non-admins get no response at all; the attempt is logged."""
+
+    @wraps(handler)
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        user = update.effective_user
+        if user is None or not users.is_admin(user.id):
+            text = update.effective_message.text if update.effective_message else None
+            log.warning(
+                "Non-admin %s (@%s) tried admin command: %r",
+                user.id if user else None, user.username if user else None, text,
+            )
+            return
+        await handler(update, context)
+
+    return wrapper
+
+
+@admin_only
+async def handle_grand(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/grand <id> <role>: set a user's role."""
+    args = context.args or []
+    if len(args) != 2 or not args[0].lstrip("-").isdigit() or args[1].lower() not in ROLES:
+        await update.effective_message.reply_html(
+            f"Usage: <code>/grand &lt;user id&gt; &lt;{'|'.join(ROLES)}&gt;</code>"
+        )
+        return
+    user_id, role = int(args[0]), args[1].lower()
+    users.set_role(user_id, role)
+    log.info("Admin %s set %s's role to %s", update.effective_user.id, user_id, role)
+    await update.effective_message.reply_text(f"✅ {user_id} is now {role}.")
+
+
+# --------------------------------------------------------------------------- #
 
 
 async def post_init(app: Application) -> None:
@@ -1363,7 +1482,9 @@ def main() -> None:
         .post_init(post_init)
         .build()
     )
+    app.add_handler(TypeHandler(Update, track_user), group=-1)
     app.add_handler(CommandHandler(["start", "help"], start))
+    app.add_handler(CommandHandler("grand", handle_grand))
     app.add_handler(CommandHandler("album", handle_album_command, filters=filters.ChatType.PRIVATE))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, handle_text))
     app.add_handler(CallbackQueryHandler(handle_pick, pattern=r"^dl:"))

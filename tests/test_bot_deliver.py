@@ -34,7 +34,7 @@ def test_no_audio_match_shows_list_d2(bot: ModuleType, monkeypatch: pytest.Monke
     context = SimpleNamespace(bot=AsyncMock())
     status = AsyncMock()
 
-    delivered = asyncio.run(bot.deliver_to_chat(context, 1, "it:1", "Song", 2, status))
+    delivered = asyncio.run(bot.deliver_to_chat(context, 1, 1, "it:1", "Song", 2, status))
 
     assert delivered is True
     markup = status.edit_text.await_args.kwargs["reply_markup"]
@@ -58,7 +58,7 @@ def test_no_audio_match_keeps_other_results_button(bot: ModuleType, monkeypatch:
     status = AsyncMock()
     others = InlineKeyboardMarkup([[InlineKeyboardButton("🔎 Other results", callback_data="ls:abc")]])
 
-    delivered = asyncio.run(bot.deliver_to_chat(context, 1, "it:1", "Song", 2, status, others))
+    delivered = asyncio.run(bot.deliver_to_chat(context, 1, 1, "it:1", "Song", 2, status, others))
 
     assert delivered is True
     markup = status.edit_text.await_args.kwargs["reply_markup"]
@@ -100,7 +100,7 @@ def test_plain_track_error_unchanged(bot: ModuleType, monkeypatch: pytest.Monkey
     context = SimpleNamespace(bot=AsyncMock())
     status = AsyncMock()
 
-    delivered = asyncio.run(bot.deliver_to_chat(context, 1, "it:1", "Song", 2, status))
+    delivered = asyncio.run(bot.deliver_to_chat(context, 1, 1, "it:1", "Song", 2, status))
 
     assert delivered is False
     status.edit_text.assert_awaited_once()

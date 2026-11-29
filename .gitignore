@@ -1,6 +1,17 @@
+# folders
+venv/
 .venv/
-.env
-file_ids.json
 __pycache__/
-bot.log
 .pytest_cache/
+
+# locals
+.env
+users.db
+file_ids.json
+
+# logs
+bot.log
+
+# tech
+CLAUDE.md
+known_issues.md

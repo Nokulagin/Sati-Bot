@@ -124,6 +124,7 @@ def _auto_pick_setup(bot, monkeypatch, make_track, exc_factory):
     update, status = _message_update()
     update.effective_message.chat_id = 1
     update.effective_message.message_id = 2
+    update.effective_user = SimpleNamespace(id=1, username="u")
     context = SimpleNamespace(user_data={}, bot=AsyncMock())
     return update, context, show_page
 

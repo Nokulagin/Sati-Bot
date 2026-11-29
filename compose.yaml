@@ -6,6 +6,7 @@ services:
     environment:
       # Overrides CACHE_FILE from .env so the cache lives in the persistent volume.
       CACHE_FILE: /data/file_ids.json
+      USERS_DB: /data/users.db
     volumes:
       - bot-data:/data
     logging:
